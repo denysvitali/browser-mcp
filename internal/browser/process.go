@@ -37,6 +37,7 @@ func startProcess(ctx context.Context, opt Options, d *display) (*process, error
 	args := []string{
 		"--ozone-platform=x11", // our display, even if the server runs in a Wayland session
 		"--remote-debugging-pipe",
+		"--disable-blink-features=AutomationControlled", // the pipe would set navigator.webdriver
 		"--user-data-dir=" + profile,
 		"--no-startup-window",
 		"--no-first-run",

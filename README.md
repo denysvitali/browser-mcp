@@ -45,7 +45,7 @@ works, but then a browser exploit can reach every session's cookies.
 | Opt-in | `evaluate` |
 
 Agents can work through captchas with the ordinary tools. The browser does not
-hide that it is automated, so some sites will refuse it regardless.
+announce that it is automated, but some sites will detect and refuse it anyway.
 
 ## Configuration
 

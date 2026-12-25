@@ -281,11 +281,14 @@ func TestHumanControlPausesAgent(t *testing.T) {
 	}
 }
 
-func TestBrowserRunsHeaded(t *testing.T) {
+func TestBrowserLooksOrdinary(t *testing.T) {
 	t.Parallel()
 	s := open(t, `<title>check</title>`)
 	if got := evalJSON(t, s, `navigator.userAgent`); strings.Contains(got, "Headless") {
 		t.Errorf("user agent says headless: %s", got)
+	}
+	if got := evalJSON(t, s, `navigator.webdriver`); got != "false" {
+		t.Errorf("navigator.webdriver is %s", got)
 	}
 }
 
