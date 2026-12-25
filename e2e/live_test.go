@@ -65,7 +65,7 @@ func (v *visitor) shot(name string) {
 	v.screenshot(fmt.Sprintf("%s-%d-%s.png", v.prefix, v.shots, name))
 }
 
-var challenge = regexp.MustCompile(`(?i)just a moment|verify(ing)? (that )?you are (a )?human|security verification|unusual traffic|not a robot|attention required|you have been blocked|access denied`)
+var challenge = regexp.MustCompile(`(?i)just a moment|verify(ing)? (that )?you are (a )?human|slide right to secure|security verification|unusual traffic|not a robot|attention required|you have been blocked|access denied`)
 
 // look returns a snapshot of the page behind any consent prompt, and ends the
 // test as blocked at a bot challenge.
@@ -229,5 +229,21 @@ func TestLiveGoogleFlights(t *testing.T) {
 			t.Logf("flight: %s, USD %s", f[2], f[1])
 		}
 		return fmt.Sprintf("%d flights, first: %s for USD %s", len(all), all[0][2], all[0][1])
+	})
+}
+
+// The New York Times blocks headless browsers outright.
+func TestLiveNYTimes(t *testing.T) {
+	live(t, "nytimes", func(v *visitor) string {
+		v.call("navigate", args{"url": "https://www.nytimes.com/"})
+		v.shot("start")
+		snap := v.until("the front page", func(snap string) bool {
+			return strings.Contains(snap, `heading "New York Times - Top Stories"`)
+		})
+		stories := strings.Count(snap, "- article")
+		if stories < 5 {
+			t.Fatalf("only %d stories in:\n%s", stories, snap)
+		}
+		return fmt.Sprintf("front page with %d stories", stories)
 	})
 }

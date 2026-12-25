@@ -53,6 +53,7 @@ type Manager struct {
 
 	mu       sync.Mutex
 	proc     *process
+	display  *display // shared by successive Chromium processes
 	sessions map[string]*Session
 	reserved map[string]int // sessions being created, per owner
 	closed   bool
@@ -82,6 +83,7 @@ func Start(ctx context.Context, opt Options) (*Manager, error) {
 	}
 	m := &Manager{opt: opt, log: opt.Logger, sessions: map[string]*Session{}, reserved: map[string]int{}, stop: make(chan struct{})}
 	if _, err := m.process(ctx); err != nil {
+		m.Close()
 		return nil, err
 	}
 	go m.reapIdle()
@@ -101,7 +103,11 @@ func (m *Manager) process(ctx context.Context) (*process, error) {
 	if p != nil {
 		return p, nil
 	}
-	p, err := startProcess(ctx, m.opt)
+	d, err := m.ensureDisplay()
+	if err != nil {
+		return nil, fmt.Errorf("starting the virtual display (is BROWSER_MCP_XVFB right?): %w", err)
+	}
+	p, err = startProcess(ctx, m.opt, d)
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +151,32 @@ func (m *Manager) process(ctx context.Context) (*process, error) {
 		}
 	}()
 	return p, nil
+}
+
+// ensureDisplay returns the running display, starting one if needed. m.launch
+// must be held.
+func (m *Manager) ensureDisplay() (*display, error) {
+	m.mu.Lock()
+	d := m.display
+	m.mu.Unlock()
+	if d != nil && d.running() {
+		return d, nil
+	}
+	if err := os.MkdirAll(m.opt.DataDir, 0o700); err != nil {
+		return nil, err
+	}
+	d, err := startDisplay(m.opt.Xvfb, filepath.Join(m.opt.DataDir, "Xauthority"), m.opt.Width, m.opt.Height)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		d.stop()
+		return nil, errors.New("shutting down")
+	}
+	m.display = d
+	return d, nil
 }
 
 func (m *Manager) onRootEvent(method string, params jsonv2.Value) {
@@ -321,7 +353,7 @@ func (m *Manager) Close() {
 		return
 	}
 	m.closed = true
-	p := m.proc
+	p, d := m.proc, m.display
 	m.mu.Unlock()
 	close(m.stop)
 	for _, s := range m.All() {
@@ -332,6 +364,9 @@ func (m *Manager) Close() {
 		cdp.Call(ctx, p.conn.Root(), browser.Close, cdp.Empty{})
 		cancel()
 		p.kill()
+	}
+	if d != nil {
+		d.stop()
 	}
 	os.RemoveAll(m.opt.DataDir)
 }
