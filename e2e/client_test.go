@@ -101,9 +101,14 @@ func (b *browser) call(tool string, a args) string {
 	return out
 }
 
+// snapshot returns all parts of the page's outline.
 func (b *browser) snapshot() string {
 	b.t.Helper()
-	return b.call("snapshot", nil)
+	out := b.call("snapshot", nil)
+	for part := 2; strings.Contains(out, fmt.Sprintf("Pass part=%d for more", part)); part++ {
+		out += "\n" + b.call("snapshot", args{"part": part})
+	}
+	return out
 }
 
 // element is a snapshot line that carries a ref.

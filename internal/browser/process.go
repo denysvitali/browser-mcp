@@ -66,6 +66,7 @@ func startProcess(ctx context.Context, opt Options) (*process, error) {
 		args = append(args, "--no-sandbox")
 	}
 
+	disableCoreDumps()
 	theirIn, ourOut, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -109,6 +110,18 @@ func startProcess(ctx context.Context, opt Options) (*process, error) {
 		return nil, fmt.Errorf("chromium failed to start: %w\n%s", err, out)
 	}
 	return p, nil
+}
+
+// disableCoreDumps applies to this process and so to its children. Chromium only
+// notices a crashed renderer once its dump is written, which can take minutes
+// because of its huge address space. Linux ignores a limit of 0 when dumps are
+// piped to a program, but 1 always means none.
+func disableCoreDumps() {
+	var l syscall.Rlimit
+	if syscall.Getrlimit(syscall.RLIMIT_CORE, &l) == nil && l.Max >= 1 {
+		l.Cur = 1
+		syscall.Setrlimit(syscall.RLIMIT_CORE, &l)
+	}
 }
 
 // kill stops the whole process group.
