@@ -105,8 +105,17 @@ func (b *browser) call(tool string, a args) string {
 func (b *browser) snapshot() string {
 	b.t.Helper()
 	out := b.call("snapshot", nil)
-	for part := 2; strings.Contains(out, fmt.Sprintf("Pass part=%d for more", part)); part++ {
-		out += "\n" + b.call("snapshot", args{"part": part})
+	for part, restarts := 2, 0; strings.Contains(out, fmt.Sprintf("Pass part=%d for more", part)); part++ {
+		more, err := b.try("snapshot", args{"part": part})
+		if err != nil {
+			// A live page may have become shorter since the previous part.
+			if restarts++; restarts > 3 || !strings.Contains(err.Error(), "the snapshot has only") {
+				b.t.Fatal(err)
+			}
+			out, part = b.call("snapshot", nil), 1
+			continue
+		}
+		out += "\n" + more
 	}
 	return out
 }
