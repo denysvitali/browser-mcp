@@ -2,6 +2,7 @@
   color-scheme: light dark;
   --bg: #f5f5f3; --panel: #fff; --line: #dcdcd7; --text: #23272a; --muted: #61686d;
   --accent: #2f6285; --on-accent: #fff; --danger: #a63a32; --warn: #8a5a00; --warn-bg: #fdf1d8; --well: #e9e9e5;
+  --glass: rgb(255 255 255 / .78); --glass-filter: blur(12px) saturate(1.6);
   --ok: #2f6b49;
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "DejaVu Sans", sans-serif;
 }
@@ -9,6 +10,7 @@
   :root {
     --bg: #15181a; --panel: #1e2224; --line: #33393d; --text: #e4e7e8; --muted: #9ba4a9;
     --accent: #8dbbd8; --on-accent: #10202b; --danger: #ee9a92; --warn: #f0c36d; --warn-bg: #352b16; --well: #0f1112;
+    --glass: rgb(24 29 32 / .62); --glass-filter: blur(12px) saturate(1.6) brightness(.5);
     --ok: #8fcba9;
   }
 }
@@ -47,13 +49,25 @@ button.danger { color: var(--danger); }
 .badge[data-kind=dialog], .badge[data-kind=human] { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 1.1rem; }
-.card { display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; color: inherit; text-decoration: none; }
+.card { display: block; position: relative; background: var(--well); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; color: inherit; text-decoration: none; }
 .card:hover { border-color: var(--muted); }
-.thumb { display: block; background: var(--well); aspect-ratio: 16 / 10; border-bottom: 1px solid var(--line); }
+.thumb { display: block; aspect-ratio: 16 / 10; }
 .thumb canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
-.card-body { display: grid; gap: .15rem; padding: .7rem .85rem .75rem; }
-.card-body > .clip { min-height: 1.3em; }
-.card-foot { margin-top: .35rem; }
+/* Glass over the live page: the tint alone must keep text readable on any page. */
+.card-info {
+  position: absolute; inset: auto 0 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: .1rem; padding: .5rem .75rem .55rem;
+  background: var(--glass); backdrop-filter: var(--glass-filter);
+  border-top: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+}
+.card-info strong { flex: none; max-width: 50%; }
+.card-info [data-id=title] { flex: 1; }
+.card-info .badge { border: 0; padding-inline: 0; color: inherit; }
+.card-info .badge::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-right: .35rem; border-radius: 50%; background: var(--muted); }
+.card-info .badge[data-kind=active]::before { background: var(--ok); }
+.card-info .badge[data-kind=loading]::before { background: var(--accent); }
+.card-info .badge[data-kind=dialog], .card-info .badge[data-kind=human] { padding-inline: .5rem; color: var(--warn); }
+.card-info .badge[data-kind=dialog]::before, .card-info .badge[data-kind=human]::before { background: var(--warn); }
+@media (prefers-reduced-transparency: reduce) { .card-info { background: var(--panel); backdrop-filter: none; } }
 .owner { max-width: 45%; }
 .empty { text-align: center; padding: 18vh 1rem; color: var(--muted); }
 .empty h2 { color: var(--text); font-size: 1.1rem; margin-bottom: .35rem; }

@@ -53,6 +53,11 @@ async function post(path, body) {
 
 const displayName = (s) => s.name || `Session ${s.id.slice(0, 6)}`;
 
+// The host of a URL, or all of it where there is none, as in about:blank.
+function host(url) {
+  return URL.parse(url)?.host || url || "No page";
+}
+
 function duration(seconds) {
   seconds = Math.max(0, Math.round(seconds));
   if (seconds < 60) return `${seconds}s`;
@@ -127,9 +132,8 @@ class Overview {
       const c = card.parts, a = s.last_action;
       setText(c.name, displayName(s));
       setText(c.title, s.state.title || "Untitled page");
-      setText(c.url, s.state.url);
       setText(c.owner, s.owner);
-      setText(c.action, a ? `${a.action}, ${ago(a.time)}` : "No actions yet");
+      setText(c.activity, `${host(s.state.url)} · ${a ? `${a.action}, ${ago(a.time)}` : "no actions yet"}`);
       showStatus(c.status, s);
     }
     for (const id of gone) {
