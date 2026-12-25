@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"regexp"
 	"slices"
@@ -29,8 +30,12 @@ func newServer(t *testing.T, opt Options) (*httptest.Server, *browser.Manager) {
 	if path == "" {
 		t.Skip("BROWSER_MCP_CHROMIUM is not set")
 	}
+	profiles := ""
+	if opt.Profiles {
+		profiles = t.TempDir()
+	}
 	m, err := browser.Start(t.Context(), browser.Options{
-		Chromium: path, NoSandbox: os.Getenv("BROWSER_MCP_NO_SANDBOX") == "true", DataDir: t.TempDir(), Logger: opt.Logger,
+		ProfilesDir: profiles, Chromium: path, NoSandbox: os.Getenv("BROWSER_MCP_NO_SANDBOX") == "true", DataDir: t.TempDir(), Logger: opt.Logger,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -140,8 +145,8 @@ func TestToolList(t *testing.T) {
 	t.Parallel()
 	want := []string{"click", "downloads", "drag", "handle_dialog", "history", "hover", "navigate", "press_key", "screenshot",
 		"scroll", "select_option", "session_close", "session_create", "session_list", "snapshot", "tabs", "type", "upload_file", "wait_for"}
-	for _, evaluate := range []bool{false, true} {
-		srv := httptest.NewServer(New(Options{Evaluate: evaluate}))
+	for _, optional := range []bool{false, true} {
+		srv := httptest.NewServer(New(Options{Evaluate: optional, Profiles: optional}))
 		defer srv.Close()
 		r, err := connect(t, srv, nil).ListTools(t.Context(), nil)
 		if err != nil {
@@ -152,7 +157,7 @@ func TestToolList(t *testing.T) {
 			got = append(got, tool.Name)
 			schema := tool.InputSchema.(map[string]any)
 			required, _ := schema["required"].([]any)
-			if perSession := tool.Name != "session_create" && tool.Name != "session_list"; slices.Contains(required, any("session_id")) != perSession {
+			if perSession := !slices.Contains([]string{"session_create", "session_list", "profile_delete"}, tool.Name); slices.Contains(required, any("session_id")) != perSession {
 				t.Errorf("%s: required %v", tool.Name, required)
 			}
 			props, _ := schema["properties"].(map[string]any)
@@ -163,6 +168,9 @@ func TestToolList(t *testing.T) {
 			}
 			if tool.Description == "" || tool.Annotations == nil {
 				t.Errorf("%s lacks a description or annotations", tool.Name)
+			}
+			if _, ok := props["profile"]; tool.Name == "session_create" && (ok != optional || props["url"] == nil) {
+				t.Errorf("session_create takes %v", props)
 			}
 			if tool.Name == "click" {
 				if x := props["x"].(map[string]any); x["type"] != "number" {
@@ -175,8 +183,8 @@ func TestToolList(t *testing.T) {
 		}
 		slices.Sort(got)
 		all := want
-		if evaluate {
-			all = append(slices.Clone(want), "evaluate")
+		if optional {
+			all = append(slices.Clone(want), "evaluate", "profile_delete")
 			slices.Sort(all)
 		}
 		if !slices.Equal(got, all) {
@@ -256,6 +264,42 @@ func TestCreateKeepsSessionWhenLoadFails(t *testing.T) {
 	ok(t, cs, "session_close", args{"session_id": match(t, `session_id: (\w+)`, out)})
 	fails(t, cs, "session_create", args{"url": "chrome://version"}, "unsupported URL")
 	ok(t, cs, "session_list", nil, "No open sessions")
+}
+
+type asUser string
+
+func (u asUser) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("X-User", string(u))
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func TestProfiles(t *testing.T) {
+	t.Parallel()
+	site := pages(t, map[string]string{"/": `<p id="p"></p><script>p.textContent = "had " + document.cookie; document.cookie = "a=1"</script>`})
+	srv, _ := newServer(t, Options{Profiles: true, Clients: Clients{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}, Header: "X-User"}})
+	alice, bob := connect(t, srv, &http.Client{Transport: asUser("alice")}), connect(t, srv, &http.Client{Transport: asUser("bob")})
+
+	id := match(t, `session_id: (\w+)`, ok(t, alice, "session_create", args{"profile": "news", "url": site.URL}, `"news": 0 cookies`))
+	ok(t, alice, "session_list", nil, id, `profile "news"`)
+	fails(t, alice, "session_create", args{"profile": "news"}, "in use by session "+id)
+	fails(t, alice, "profile_delete", args{"profile": "news"}, "in use by session "+id)
+	ok(t, alice, "session_close", args{"session_id": id}, `"news" saved`)
+	ok(t, alice, "session_list", nil, "No open sessions", "Saved profiles: news")
+
+	if out := ok(t, bob, "session_list", nil); strings.Contains(out, "news") {
+		t.Errorf("bob sees alice's profile:\n%s", out)
+	}
+	fails(t, bob, "profile_delete", args{"profile": "news"}, "no saved profile")
+	ok(t, bob, "session_create", args{"profile": "news"}, `"news": 0 cookies`)
+
+	id = match(t, `session_id: (\w+)`, ok(t, alice, "session_create", args{"profile": "news", "url": site.URL}, `"news": 1 cookies`))
+	ok(t, alice, "snapshot", args{"session_id": id}, "had a=1")
+	ok(t, alice, "session_close", args{"session_id": id})
+	ok(t, alice, "profile_delete", args{"profile": "news"})
+	if out := ok(t, alice, "session_list", nil); strings.Contains(out, "news") {
+		t.Errorf("profile still there:\n%s", out)
+	}
 }
 
 func TestOwnersAreIsolated(t *testing.T) {

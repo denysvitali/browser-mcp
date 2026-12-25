@@ -42,7 +42,7 @@ works, but then a browser exploit can reach every session's cookies.
 | Navigation | `navigate` `history` `tabs` |
 | Reading | `snapshot` `screenshot` `wait_for` `downloads` |
 | Acting | `click` `hover` `drag` `type` `upload_file` `press_key` `select_option` `scroll` `handle_dialog` |
-| Opt-in | `evaluate` |
+| Opt-in | `evaluate` `profile_delete` |
 
 Agents can work through captchas with the ordinary tools. The browser does not
 announce that it is automated, but some sites will detect and refuse it anyway.
@@ -69,7 +69,8 @@ Environment variables, all prefixed with `BROWSER_MCP_`:
 | `NO_SANDBOX` | `false` | See above |
 | `CHROMIUM` | `/usr/bin/chromium` | |
 | `XVFB` | `Xvfb` | Virtual display; Chromium runs headed on it, since sites block headless browsers |
-| `DATA_DIR` | temp dir (`/data` in the image) | Profile and downloads; wiped on start |
+| `DATA_DIR` | temp dir (`/data` in the image) | Browser files and downloads; wiped on start |
+| `PROFILES_DIR` | | Offer saved profiles and keep them here, for instance `/data/profiles` on a volume; needs `CLIENT_ID_HEADER` |
 | `LOG_LEVEL` | `info` | |
 
 Clients are told apart by IP address, so those behind one NAT or an untrusted
@@ -77,3 +78,9 @@ proxy share their sessions. Set `TRUSTED_PROXIES`, or better `CLIENT_ID_HEADER`,
 when that matters.
 
 Sessions live in memory: they end when the server restarts or Chromium crashes.
+
+With `PROFILES_DIR`, agents can pass a `profile` name to `session_create` to
+start with the cookies that the last session under that name had when it closed.
+Other storage is not kept, and a crash loses what changed since. Each client has
+its own profiles, but they are **unencrypted logins on disk**: protect the
+volume, and do not share it between servers.

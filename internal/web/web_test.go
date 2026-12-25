@@ -38,7 +38,7 @@ func setup(t *testing.T, page string) (ui *httptest.Server, s *browser.Session) 
 		fmt.Fprint(w, page)
 	}))
 	t.Cleanup(site.Close)
-	if s, err = m.Create(t.Context(), "alice", "demo"); err != nil {
+	if s, err = m.Create(t.Context(), "alice", "demo", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Do(t.Context(), "navigate", site.URL, func(ctx context.Context, tab *browser.Tab) error { return tab.Navigate(ctx, site.URL) }); err != nil {

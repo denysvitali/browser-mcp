@@ -23,6 +23,7 @@ type config struct {
 	NoSandbox      bool
 	WebGL          bool
 	DataDir        string
+	ProfilesDir    string // empty disables saved profiles
 	TrustedProxies []netip.Prefix
 	ClientIDHeader string
 	PublicURL      *url.URL
@@ -48,6 +49,7 @@ func loadConfig(lookup func(string) (string, bool)) (config, error) {
 		NoSandbox:      setting(lookup, &errs, "NO_SANDBOX", "false", parseBool),
 		WebGL:          setting(lookup, &errs, "ENABLE_WEBGL", "false", parseBool),
 		DataDir:        setting(lookup, &errs, "DATA_DIR", os.TempDir(), parseString),
+		ProfilesDir:    setting(lookup, &errs, "PROFILES_DIR", "", parseString),
 		TrustedProxies: setting(lookup, &errs, "TRUSTED_PROXIES", "", parsePrefixes),
 		ClientIDHeader: setting(lookup, &errs, "CLIENT_ID_HEADER", "", parseHeader),
 		PublicURL:      setting(lookup, &errs, "PUBLIC_URL", "", parsePublicURL),
@@ -69,6 +71,9 @@ func loadConfig(lookup func(string) (string, bool)) (config, error) {
 	c.Width, c.Height = size[0], size[1]
 	if c.ClientIDHeader != "" && len(c.TrustedProxies) == 0 {
 		errs = append(errs, errors.New(envPrefix+"CLIENT_ID_HEADER needs "+envPrefix+"TRUSTED_PROXIES: otherwise every request would be rejected"))
+	}
+	if c.ProfilesDir != "" && c.ClientIDHeader == "" {
+		errs = append(errs, errors.New(envPrefix+"PROFILES_DIR needs "+envPrefix+"CLIENT_ID_HEADER: an IP address can pass to another client, who would get the saved logins"))
 	}
 	return c, errors.Join(errs...)
 }

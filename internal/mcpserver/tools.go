@@ -32,6 +32,15 @@ type createArgs struct {
 	URL  string `json:"url,omitempty" jsonschema:"page to open right away (http or https)"`
 }
 
+type createWithProfileArgs struct {
+	createArgs
+	Profile string `json:"profile,omitempty" jsonschema:"saved profile to continue with, or a new name such as news; lowercase letters, digits, - and _"`
+}
+
+type profileArgs struct {
+	Profile string `json:"profile" jsonschema:"name of the saved profile"`
+}
+
 type navigateArgs struct {
 	sessionArg
 	URL string `json:"url" jsonschema:"full http:// or https:// URL"`
@@ -147,21 +156,38 @@ type evaluateArgs struct {
 }
 
 func (s *server) addTools(srv *mcp.Server) {
-	addTool(srv, mcp.Tool{
+	create := mcp.Tool{
 		Name:        "session_create",
 		Description: "Open a new isolated browser session (own cookies, storage and downloads) and return its session_id. It outlives this connection, so check session_list before creating another, and close it when done.",
 		Annotations: changes(false, false),
-	}, s.sessionCreate)
+	}
+	if s.opt.Profiles {
+		create.Description += " With a profile, it starts with the cookies, and so most logins, of the last session that used it, and saves its own when it closes. Use one only for sites you will return to."
+		addTool(srv, create, s.sessionCreate)
+		addTool(srv, mcp.Tool{
+			Name:        "profile_delete",
+			Description: "Delete a saved profile with its cookies. session_list shows the saved ones.",
+			Annotations: changes(true, false),
+		}, s.profileDelete)
+	} else {
+		addTool(srv, create, func(ctx context.Context, in createArgs) (*mcp.CallToolResult, error) {
+			return s.sessionCreate(ctx, createWithProfileArgs{createArgs: in})
+		})
+	}
 	addTool(srv, mcp.Tool{
 		Name:        "session_list",
 		Description: "List your open browser sessions with their current pages.",
 		Annotations: readOnly(),
 	}, s.sessionList)
-	addTool(srv, mcp.Tool{
+	closing := mcp.Tool{
 		Name:        "session_close",
 		Description: "Close a session, discarding its tabs, logins and downloaded files.",
 		Annotations: changes(true, false),
-	}, s.sessionClose)
+	}
+	if s.opt.Profiles {
+		closing.Description += " If it has a profile, its cookies are saved first."
+	}
+	addTool(srv, closing, s.sessionClose)
 	addTool(srv, mcp.Tool{
 		Name:        "navigate",
 		Description: "Open a URL in the active tab and wait for it to load. Returns the URL and title only; use snapshot to read the page.",
@@ -378,7 +404,7 @@ func withState(ctx context.Context, sess *browser.Session, err error) error {
 	return fmt.Errorf("%w\n\n%s", err, formatState(sess.State(ctx)))
 }
 
-func (s *server) sessionCreate(ctx context.Context, in createArgs) (*mcp.CallToolResult, error) {
+func (s *server) sessionCreate(ctx context.Context, in createWithProfileArgs) (*mcp.CallToolResult, error) {
 	if utf8.RuneCountInString(in.Name) > maxNameLength {
 		return nil, fmt.Errorf("name is longer than %d characters", maxNameLength)
 	}
@@ -387,11 +413,14 @@ func (s *server) sessionCreate(ctx context.Context, in createArgs) (*mcp.CallToo
 			return nil, err
 		}
 	}
-	sess, err := s.opt.Manager.Create(ctx, clientFrom(ctx).owner, in.Name)
+	sess, err := s.opt.Manager.Create(ctx, clientFrom(ctx).owner, in.Name, in.Profile)
 	if err != nil {
 		return nil, err
 	}
 	out := "session_id: " + sess.ID
+	if sess.Profile != "" {
+		out += fmt.Sprintf("\nProfile %q: %d cookies restored; close the session to save it.", sess.Profile, sess.Restored)
+	}
 	if in.URL == "" {
 		return text(out), nil
 	}
@@ -404,11 +433,12 @@ func (s *server) sessionCreate(ctx context.Context, in createArgs) (*mcp.CallToo
 }
 
 func (s *server) sessionList(ctx context.Context, _ struct{}) (*mcp.CallToolResult, error) {
-	list := s.opt.Manager.List(clientFrom(ctx).owner)
-	if len(list) == 0 {
-		return text("No open sessions."), nil
-	}
+	owner := clientFrom(ctx).owner
+	list := s.opt.Manager.List(owner)
 	var b strings.Builder
+	if len(list) == 0 {
+		b.WriteString("No open sessions.\n")
+	}
 	for _, sess := range list {
 		st := sess.State(ctx)
 		fmt.Fprintf(&b, "%s", sess.ID)
@@ -416,10 +446,20 @@ func (s *server) sessionList(ctx context.Context, _ struct{}) (*mcp.CallToolResu
 			fmt.Fprintf(&b, " %q", sess.Name)
 		}
 		fmt.Fprintf(&b, ", opened %s ago, at %s %q", time.Since(sess.CreatedAt).Round(time.Second), cut(st.URL, maxText), cut(st.Title, maxText/2))
+		if sess.Profile != "" {
+			fmt.Fprintf(&b, ", profile %q", sess.Profile)
+		}
 		if st.HumanControl {
 			b.WriteString(", controlled by a human")
 		}
 		b.WriteByte('\n')
+	}
+	saved, err := s.opt.Manager.Profiles(owner)
+	if err != nil {
+		return nil, err
+	}
+	if len(saved) > 0 {
+		b.WriteString("Saved profiles: " + strings.Join(saved, ", ") + "\n")
 	}
 	return text(strings.TrimSuffix(b.String(), "\n")), nil
 }
@@ -429,9 +469,22 @@ func (s *server) sessionClose(ctx context.Context, in sessionArg) (*mcp.CallTool
 	if err != nil {
 		return nil, err
 	}
-	sess.Close()
+	err = sess.Close()
 	s.log.Info("session closed", "session", sess.ID)
+	if err != nil {
+		return nil, fmt.Errorf("the session is closed, but its %w", err)
+	}
+	if sess.Profile != "" {
+		return text(fmt.Sprintf("Session closed, profile %q saved.", sess.Profile)), nil
+	}
 	return text("Session closed."), nil
+}
+
+func (s *server) profileDelete(ctx context.Context, in profileArgs) (*mcp.CallToolResult, error) {
+	if err := s.opt.Manager.DeleteProfile(clientFrom(ctx).owner, in.Profile); err != nil {
+		return nil, err
+	}
+	return text("Profile deleted."), nil
 }
 
 func (s *server) snapshot(ctx context.Context, in snapshotArgs) (*mcp.CallToolResult, error) {

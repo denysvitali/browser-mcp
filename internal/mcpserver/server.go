@@ -17,6 +17,7 @@ type Options struct {
 	Clients   Clients
 	PublicURL *url.URL // base of download links; nil derives it from each request
 	Evaluate  bool     // offer the evaluate tool
+	Profiles  bool     // offer saved profiles; clients must be identified by Clients.Header
 	Logger    *slog.Logger
 }
 

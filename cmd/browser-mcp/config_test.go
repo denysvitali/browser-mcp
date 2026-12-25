@@ -65,4 +65,10 @@ func TestConfigErrors(t *testing.T) {
 	if _, err := load(map[string]string{"CLIENT_ID_HEADER": "X-User"}); err == nil {
 		t.Error("CLIENT_ID_HEADER without TRUSTED_PROXIES accepted")
 	}
+	if _, err := load(map[string]string{"PROFILES_DIR": "/p", "TRUSTED_PROXIES": "10.0.0.0/8"}); err == nil {
+		t.Error("PROFILES_DIR without CLIENT_ID_HEADER accepted")
+	}
+	if c, err := load(map[string]string{"PROFILES_DIR": "/p", "TRUSTED_PROXIES": "10.0.0.0/8", "CLIENT_ID_HEADER": "X-User"}); err != nil || c.ProfilesDir != "/p" {
+		t.Errorf("%+v, %v", c, err)
+	}
 }

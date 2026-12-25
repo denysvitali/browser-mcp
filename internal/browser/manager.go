@@ -35,7 +35,8 @@ type Options struct {
 	WebGL            bool                         // in software; there is no GPU
 	Proxy            string                       // host:port of the egress proxy; empty means direct
 	ProxyFailure     func(hostport string) string // why the proxy refused a host, or ""
-	DataDir          string                       // holds the profile and downloads; wiped on start
+	DataDir          string                       // holds Chromium's files and downloads; wiped on start
+	ProfilesDir      string                       // keeps saved profiles, see profile.go; empty disables them
 	Width, Height    int
 	MaxPerOwner      int
 	MaxTotal         int
@@ -55,7 +56,8 @@ type Manager struct {
 	proc     *process
 	display  *display // shared by successive Chromium processes
 	sessions map[string]*Session
-	reserved map[string]int // sessions being created, per owner
+	reserved map[string]int    // sessions being created, per owner
+	inUse    map[string]string // session id by path of its profile
 	closed   bool
 	stop     chan struct{}
 }
@@ -78,10 +80,23 @@ func Start(ctx context.Context, opt Options) (*Manager, error) {
 	}
 	// Only our own subdirectory is wiped, whatever DataDir points at.
 	opt.DataDir = filepath.Join(dir, "browser-mcp")
+	if opt.ProfilesDir != "" {
+		if opt.ProfilesDir, err = filepath.Abs(opt.ProfilesDir); err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(opt.ProfilesDir+"/", opt.DataDir+"/") {
+			return nil, fmt.Errorf("profiles cannot be kept in %s, which is wiped on start", opt.DataDir)
+		}
+		// Find out now that it is not writable, not when the first login is lost.
+		probe := filepath.Join(opt.ProfilesDir, ".writable")
+		if err := errors.Join(writeFile(probe, nil), os.Remove(probe)); err != nil {
+			return nil, fmt.Errorf("profiles cannot be saved: %w", err)
+		}
+	}
 	if err := os.RemoveAll(opt.DataDir); err != nil {
 		return nil, err
 	}
-	m := &Manager{opt: opt, log: opt.Logger, sessions: map[string]*Session{}, reserved: map[string]int{}, stop: make(chan struct{})}
+	m := &Manager{opt: opt, log: opt.Logger, sessions: map[string]*Session{}, reserved: map[string]int{}, inUse: map[string]string{}, stop: make(chan struct{})}
 	if _, err := m.process(ctx); err != nil {
 		m.Close()
 		return nil, err
@@ -207,8 +222,9 @@ func (m *Manager) onRootEvent(method string, params jsonv2.Value) {
 	go owner.attachTab(p.conn.Session(ev.SessionID), ev.TargetInfo)
 }
 
-// Create opens a new isolated session with one blank tab.
-func (m *Manager) Create(ctx context.Context, owner, name string) (*Session, error) {
+// Create opens a new isolated session with one blank tab. If profile is not
+// empty, the session continues with the cookies saved under that name.
+func (m *Manager) Create(ctx context.Context, owner, name, profile string) (*Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, actionTimeout)
 	defer cancel()
 	m.mu.Lock()
@@ -225,8 +241,17 @@ func (m *Manager) Create(ctx context.Context, owner, name string) (*Session, err
 		m.mu.Unlock()
 		return nil, ErrLimit
 	}
+	id, profilePath := strings.ToLower(rand.Text()[:12]), ""
+	if profile != "" {
+		var err error
+		if profilePath, err = m.claimProfile(owner, profile, id); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+	}
 	m.reserved[owner]++
 	m.mu.Unlock()
+	registered := false // from then on, the session releases its profile
 	reserved := true
 	release := func() { // with m.mu held
 		if reserved {
@@ -240,6 +265,9 @@ func (m *Manager) Create(ctx context.Context, owner, name string) (*Session, err
 		m.mu.Lock()
 		release()
 		m.mu.Unlock()
+		if !registered {
+			m.releaseProfile(profilePath)
+		}
 	}()
 
 	p, err := m.process(ctx)
@@ -252,9 +280,10 @@ func (m *Manager) Create(ctx context.Context, owner, name string) (*Session, err
 		return nil, err
 	}
 	s := &Session{
-		ID:        strings.ToLower(rand.Text()[:12]),
+		ID:        id,
 		Owner:     owner,
 		Name:      name,
+		Profile:   profile,
 		CreatedAt: time.Now(),
 		mgr:       m,
 		proc:      p,
@@ -267,6 +296,7 @@ func (m *Manager) Create(ctx context.Context, owner, name string) (*Session, err
 	}
 	s.dir = filepath.Join(m.opt.DataDir, "downloads", s.ID)
 	s.uploads = filepath.Join(m.opt.DataDir, "uploads", s.ID)
+	s.profilePath = profilePath
 	m.mu.Lock()
 	release()
 	if m.proc != p {
@@ -274,6 +304,7 @@ func (m *Manager) Create(ctx context.Context, owner, name string) (*Session, err
 		return nil, errors.New("browser crashed while creating the session; try again")
 	}
 	m.sessions[s.ID] = s
+	registered = true
 	m.mu.Unlock()
 
 	s.act <- struct{}{} // busy, so a slow start does not count as idle

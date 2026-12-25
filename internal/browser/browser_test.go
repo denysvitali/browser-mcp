@@ -39,7 +39,7 @@ func newManager(t *testing.T, edit func(*Options)) *Manager {
 
 func newSession(t *testing.T, m *Manager) *Session {
 	t.Helper()
-	s, err := m.Create(t.Context(), "owner", "")
+	s, err := m.Create(t.Context(), "owner", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,17 +122,17 @@ func TestOwnershipAndLimits(t *testing.T) {
 	if _, err := m.Get("other", s.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("other owner got %v", err)
 	}
-	if _, err := m.Create(t.Context(), "owner", ""); !errors.Is(err, ErrLimit) {
+	if _, err := m.Create(t.Context(), "owner", "", ""); !errors.Is(err, ErrLimit) {
 		t.Fatalf("per-owner limit: %v", err)
 	}
-	if _, err := m.Create(t.Context(), "other", ""); err != nil {
+	if _, err := m.Create(t.Context(), "other", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Create(t.Context(), "third", ""); !errors.Is(err, ErrLimit) {
+	if _, err := m.Create(t.Context(), "third", "", ""); !errors.Is(err, ErrLimit) {
 		t.Fatalf("total limit: %v", err)
 	}
 	s.Close()
-	if _, err := m.Create(t.Context(), "owner", ""); err != nil {
+	if _, err := m.Create(t.Context(), "owner", "", ""); err != nil {
 		t.Fatal(err)
 	}
 }

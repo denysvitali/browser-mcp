@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chromedp/cdproto/browser"
@@ -38,17 +39,21 @@ type Session struct {
 	ID        string
 	Owner     string
 	Name      string
+	Profile   string // saved profile it uses, or ""
+	Restored  int    // cookies that came from the profile
 	CreatedAt time.Time
 
-	mgr       *Manager
-	proc      *process
-	contextID cdp.BrowserContextID
-	dir       string // downloads
-	uploads   string // files handed to pages
-	browser   *cdpconn.Session
-	act       chan struct{} // held by the running Do
-	done      chan struct{}
-	closeOnce sync.Once
+	mgr           *Manager
+	proc          *process
+	contextID     cdp.BrowserContextID
+	dir           string // downloads
+	uploads       string // files handed to pages
+	profilePath   string
+	profileLoaded atomic.Bool
+	browser       *cdpconn.Session
+	act           chan struct{} // held by the running Do
+	done          chan struct{}
+	closeOnce     sync.Once
 
 	mu         sync.Mutex
 	lastUsed   time.Time
@@ -107,6 +112,9 @@ func (s *Session) init(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := s.loadProfile(ctx); err != nil {
+		return err
 	}
 	return s.openTab(ctx)
 }
@@ -350,18 +358,29 @@ func (s *Session) Idle() time.Duration {
 // Done is closed when the session ends.
 func (s *Session) Done() <-chan struct{} { return s.done }
 
-// Close destroys the session and its data.
-func (s *Session) Close() {
+// Close saves the session's profile, if it has one, and destroys everything
+// else. An error means that the profile was not saved.
+func (s *Session) Close() (err error) {
 	s.mgr.mu.Lock()
+	open := s.mgr.sessions[s.ID] == s
 	delete(s.mgr.sessions, s.ID)
 	s.mgr.mu.Unlock()
+	if !open { // someone else is closing it, perhaps still saving the cookies
+		<-s.done
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if err = s.saveProfile(ctx); err != nil {
+		s.mgr.log.Error("profile not saved", "session", s.ID, "err", err)
+		err = fmt.Errorf("profile %q was not saved: %w", s.Profile, err)
+	}
 	cdp.Call(ctx, s.proc.conn.Root(), target.DisposeBrowserContext, target.DisposeBrowserContextParams{BrowserContextID: s.contextID})
 	if s.browser != nil {
 		cdp.Call(ctx, s.proc.conn.Root(), target.DetachFromTarget, target.DetachFromTargetParams{SessionID: s.browser.ID()})
 	}
 	s.dispose()
+	return err
 }
 
 // dispose releases local state only.
@@ -370,5 +389,6 @@ func (s *Session) dispose() {
 		close(s.done)
 		os.RemoveAll(s.dir)
 		os.RemoveAll(s.uploads)
+		s.mgr.releaseProfile(s.profilePath)
 	})
 }

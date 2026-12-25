@@ -85,6 +85,7 @@ func run(cfg config) error {
 		Proxy:            proxyAddr.String(),
 		ProxyFailure:     filter.Failure,
 		DataDir:          cfg.DataDir,
+		ProfilesDir:      cfg.ProfilesDir,
 		Width:            cfg.Width,
 		Height:           cfg.Height,
 		MaxPerOwner:      cfg.MaxPerClient,
@@ -103,6 +104,7 @@ func run(cfg config) error {
 		Clients:   mcpserver.Clients{TrustedProxies: cfg.TrustedProxies, Header: cfg.ClientIDHeader},
 		PublicURL: cfg.PublicURL,
 		Evaluate:  cfg.Evaluate,
+		Profiles:  cfg.ProfilesDir != "",
 		Logger:    log,
 	}))
 	if err != nil {

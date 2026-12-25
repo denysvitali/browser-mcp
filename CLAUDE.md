@@ -24,6 +24,7 @@ configuration are in README.md; keep both files brief and current.
 - Page content is hostile: quote it in tool output, use `textContent` in the UI.
 - Chromium runs headed on a private Xvfb display that outlives its crashes; real sites block headless, which saves no memory either.
 - Hiding automation from sites is fine; prefer Chromium flags to injected scripts, which pages can detect. No captcha-solving services, and no tool that asks a human.
+- Saved profiles hold logins: only for clients identified by header, never by IP. A session that did not load its profile must not save it.
 - MCP is stateless. State belongs to browser sessions, not connections.
 
 ## Test
