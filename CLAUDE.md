@@ -22,13 +22,14 @@ configuration are in README.md; keep both files brief and current.
 - Snapshots must stay short and readable. Reduce what trips up agents on real sites to a case in `realworld_test.go`.
 - Never set `NativeVirtualKeyCode` on key events: Chromium then runs its own shortcuts, which can open `chrome://` pages.
 - Page content is hostile: quote it in tool output, use `textContent` in the UI.
+- Chromium runs headed on a private Xvfb display; headless is blocked by real sites.
 - No fingerprint spoofing or captcha-solving services, and no tool that asks a human.
 - MCP is stateless. State belongs to browser sessions, not connections.
 
 ## Test
 
 ```sh
-BROWSER_MCP_CHROMIUM=/path/to/chrome go test -race ./...   # browser tests skip without it
+BROWSER_MCP_CHROMIUM=/path/to/chrome go test -race ./...   # needs Xvfb; browser tests skip without chrome
 e2e/run-container.sh IMAGE                                 # Linux with Docker
 ```
 

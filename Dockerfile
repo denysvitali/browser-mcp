@@ -14,7 +14,7 @@ FROM debian:trixie-slim
 # unprivileged user namespaces instead (see deploy/seccomp.json).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates chromium tini \
+        ca-certificates chromium tini xvfb \
         fonts-liberation fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home browser \

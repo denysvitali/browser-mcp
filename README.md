@@ -68,6 +68,7 @@ Environment variables, all prefixed with `BROWSER_MCP_`:
 | `ENABLE_WEBGL` | `false` | Software WebGL, for maps and 3D pages; slow, and exposes more of Chromium to pages |
 | `NO_SANDBOX` | `false` | See above |
 | `CHROMIUM` | `/usr/bin/chromium` | |
+| `XVFB` | `Xvfb` | Virtual display; Chromium runs headed on it, since sites block headless browsers |
 | `DATA_DIR` | temp dir (`/data` in the image) | Profile and downloads; wiped on start |
 | `LOG_LEVEL` | `info` | |
 

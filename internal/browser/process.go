@@ -21,6 +21,7 @@ import (
 type process struct {
 	conn   *cdpconn.Conn
 	cmd    *exec.Cmd
+	xvfb   *display
 	exited chan struct{}
 	stderr tail
 }
@@ -35,7 +36,6 @@ func startProcess(ctx context.Context, opt Options) (*process, error) {
 		return nil, err
 	}
 	args := []string{
-		"--headless=new",
 		"--remote-debugging-pipe",
 		"--user-data-dir=" + profile,
 		"--no-startup-window",
@@ -77,9 +77,18 @@ func startProcess(ctx context.Context, opt Options) (*process, error) {
 		ourOut.Close()
 		return nil, err
 	}
-	p := &process{exited: make(chan struct{})}
+	xd, displayName, err := startDisplay(opt.Xvfb, opt.Width, opt.Height)
+	if err != nil {
+		theirIn.Close()
+		theirOut.Close()
+		ourIn.Close()
+		ourOut.Close()
+		return nil, fmt.Errorf("starting virtual display (set BROWSER_MCP_XVFB if Xvfb is not on PATH): %w", err)
+	}
+	p := &process{xvfb: xd, exited: make(chan struct{})}
 	p.cmd = exec.Command(opt.Chromium, args...)
 	p.cmd.ExtraFiles = []*os.File{theirIn, theirOut} // fds 3 and 4
+	p.cmd.Env = withDisplay(os.Environ(), displayName)
 	p.cmd.Stderr = &p.stderr
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	p.cmd.WaitDelay = 2 * time.Second
@@ -89,6 +98,7 @@ func startProcess(ctx context.Context, opt Options) (*process, error) {
 	if err != nil {
 		ourIn.Close()
 		ourOut.Close()
+		xd.stop()
 		return nil, fmt.Errorf("starting chromium: %w", err)
 	}
 	p.conn = cdpconn.New(ourIn, ourOut)
@@ -132,6 +142,19 @@ func (p *process) kill() {
 		syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
 	}
 	p.conn.Close()
+	p.xvfb.stop()
+}
+
+// withDisplay sets DISPLAY and drops WAYLAND_DISPLAY, so Chromium uses our
+// Xvfb even if the server itself runs on a desktop.
+func withDisplay(env []string, display string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "DISPLAY=") && !strings.HasPrefix(kv, "WAYLAND_DISPLAY=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "DISPLAY="+display)
 }
 
 func (p *process) output() string { return p.stderr.String() }

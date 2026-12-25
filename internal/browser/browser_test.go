@@ -25,7 +25,7 @@ func newManager(t *testing.T, edit func(*Options)) *Manager {
 	if path == "" {
 		t.Skip("BROWSER_MCP_CHROMIUM is not set")
 	}
-	opt := Options{Chromium: path, NoSandbox: os.Getenv("BROWSER_MCP_NO_SANDBOX") == "true", DataDir: t.TempDir()}
+	opt := Options{Chromium: path, Xvfb: os.Getenv("BROWSER_MCP_XVFB"), NoSandbox: os.Getenv("BROWSER_MCP_NO_SANDBOX") == "true", DataDir: t.TempDir()}
 	if edit != nil {
 		edit(&opt)
 	}
@@ -278,6 +278,14 @@ func TestHumanControlPausesAgent(t *testing.T) {
 	release()
 	if err := s.Do(t.Context(), "x", "", nop); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBrowserRunsHeaded(t *testing.T) {
+	t.Parallel()
+	s := open(t, `<title>check</title>`)
+	if got := evalJSON(t, s, `navigator.userAgent`); strings.Contains(got, "Headless") {
+		t.Errorf("user agent says headless: %s", got)
 	}
 }
 

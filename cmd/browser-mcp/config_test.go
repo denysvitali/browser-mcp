@@ -21,7 +21,7 @@ func TestConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Listen != ":8080" || c.UIListen != ":8081" || c.Chromium != "/usr/bin/chromium" || c.NoSandbox || c.DataDir == "" ||
+	if c.Listen != ":8080" || c.UIListen != ":8081" || c.Chromium != "/usr/bin/chromium" || c.Xvfb != "Xvfb" || c.NoSandbox || c.DataDir == "" ||
 		c.IdleTimeout != 30*time.Minute || c.MaxSessions != 20 || c.MaxPerClient != 5 || c.MaxDownloadMB != 1024 ||
 		c.Width != 1280 || c.Height != 800 || c.Evaluate || c.LogLevel != slog.LevelInfo || c.PublicURL != nil {
 		t.Errorf("%+v", c)
@@ -31,7 +31,7 @@ func TestConfigDefaults(t *testing.T) {
 func TestConfigValues(t *testing.T) {
 	t.Parallel()
 	c, err := load(map[string]string{
-		"UI_LISTEN": "", "TRUSTED_PROXIES": "10.1.2.3/8, 192.0.2.1,::ffff:198.51.100.0/120, fd00::1", "CLIENT_ID_HEADER": "X-Forwarded-User",
+		"UI_LISTEN": "", "XVFB": "/opt/xvfb", "TRUSTED_PROXIES": "10.1.2.3/8, 192.0.2.1,::ffff:198.51.100.0/120, fd00::1", "CLIENT_ID_HEADER": "X-Forwarded-User",
 		"PUBLIC_URL": "https://a.test/b", "VIEWPORT": "800x600", "IDLE_TIMEOUT": "0", "MAX_SESSIONS": "0", "LOG_LEVEL": "debug", "ENABLE_EVALUATE": "true",
 	})
 	if err != nil {
@@ -40,7 +40,7 @@ func TestConfigValues(t *testing.T) {
 	if got := fmt.Sprint(c.TrustedProxies); got != "[10.0.0.0/8 192.0.2.1/32 198.51.100.0/24 fd00::1/128]" {
 		t.Error(got)
 	}
-	if c.UIListen != "" || c.Width != 800 || c.Height != 600 || c.IdleTimeout != 0 || c.MaxSessions != 0 ||
+	if c.UIListen != "" || c.Xvfb != "/opt/xvfb" || c.Width != 800 || c.Height != 600 || c.IdleTimeout != 0 || c.MaxSessions != 0 ||
 		c.LogLevel != slog.LevelDebug || !c.Evaluate || c.PublicURL.Host != "a.test" {
 		t.Errorf("%+v", c)
 	}

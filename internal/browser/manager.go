@@ -30,6 +30,7 @@ var (
 // Options configures a Manager. Zero limits and durations mean "no limit".
 type Options struct {
 	Chromium         string // path to the executable
+	Xvfb             string // virtual display binary; defaults to "Xvfb"
 	NoSandbox        bool
 	WebGL            bool                         // in software; there is no GPU
 	Proxy            string                       // host:port of the egress proxy; empty means direct
@@ -66,6 +67,9 @@ func Start(ctx context.Context, opt Options) (*Manager, error) {
 	}
 	if opt.Width == 0 || opt.Height == 0 {
 		opt.Width, opt.Height = 1280, 800
+	}
+	if opt.Xvfb == "" {
+		opt.Xvfb = "Xvfb"
 	}
 	dir, err := filepath.Abs(opt.DataDir)
 	if err != nil {

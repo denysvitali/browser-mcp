@@ -19,6 +19,7 @@ type config struct {
 	Listen         string
 	UIListen       string // empty disables the UI
 	Chromium       string
+	Xvfb           string
 	NoSandbox      bool
 	WebGL          bool
 	DataDir        string
@@ -43,6 +44,7 @@ func loadConfig(lookup func(string) (string, bool)) (config, error) {
 		UIListen:       ":8081",
 		Listen:         setting(lookup, &errs, "LISTEN", ":8080", parseListen),
 		Chromium:       setting(lookup, &errs, "CHROMIUM", "/usr/bin/chromium", parseString),
+		Xvfb:           setting(lookup, &errs, "XVFB", "Xvfb", parseString),
 		NoSandbox:      setting(lookup, &errs, "NO_SANDBOX", "false", parseBool),
 		WebGL:          setting(lookup, &errs, "ENABLE_WEBGL", "false", parseBool),
 		DataDir:        setting(lookup, &errs, "DATA_DIR", os.TempDir(), parseString),

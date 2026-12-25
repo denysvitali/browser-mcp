@@ -34,6 +34,8 @@ jobs:
           files=$(gofmt -l .)
           [ -z "$files" ] || { echo "Not gofmt-ed: $files"; exit 1; }
       - run: go vet ./...
+      # Chromium runs headed on a private Xvfb display.
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
       # Ubuntu's AppArmor denies the unprivileged user namespaces that
       # Chromium's sandbox needs.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0

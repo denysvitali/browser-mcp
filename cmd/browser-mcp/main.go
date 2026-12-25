@@ -79,6 +79,7 @@ func run(cfg config) error {
 
 	manager, err := browser.Start(ctx, browser.Options{
 		Chromium:         cfg.Chromium,
+		Xvfb:             cfg.Xvfb,
 		NoSandbox:        cfg.NoSandbox,
 		WebGL:            cfg.WebGL,
 		Proxy:            proxyAddr.String(),
