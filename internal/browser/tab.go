@@ -55,14 +55,16 @@ func (s *Session) attachTab(c *cdpconn.Session, info *target.Info) {
 	ctx, cancel := context.WithTimeout(s.context(), actionTimeout)
 	defer cancel()
 	c.Listen(func(m string, p jsonv2.Value) { t.onEvent(c, m, p) })
+	b := &cdpconn.Batch{Session: c}
 	err := errors.Join(
-		t.setup(ctx, c),
-		second(cdp.Call(ctx, c, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{
+		t.setup(ctx, b),
+		second(cdp.Call(ctx, b, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{
 			Width: int64(s.mgr.opt.Width), Height: int64(s.mgr.opt.Height), DeviceScaleFactor: 1,
 		})),
 		// Hidden tabs otherwise stop rendering, which breaks screenshots and the live view.
-		second(cdp.Call(ctx, c, emulation.SetFocusEmulationEnabled, emulation.SetFocusEmulationEnabledParams{Enabled: true})),
-		second(cdp.Call(ctx, c, runtime.RunIfWaitingForDebugger, cdp.Empty{})),
+		second(cdp.Call(ctx, b, emulation.SetFocusEmulationEnabled, emulation.SetFocusEmulationEnabledParams{Enabled: true})),
+		second(cdp.Call(ctx, b, runtime.RunIfWaitingForDebugger, cdp.Empty{})),
+		b.Wait(),
 	)
 	if err != nil && !errors.Is(err, cdpconn.ErrDetached) {
 		s.mgr.log.Warn("tab setup failed", "session", s.ID, "err", err)
@@ -92,7 +94,7 @@ func second[T any](_ T, err error) error { return err }
 
 // setup enables events on a page or iframe session and attaches its own
 // out-of-process iframes.
-func (t *Tab) setup(ctx context.Context, c *cdpconn.Session) error {
+func (t *Tab) setup(ctx context.Context, c cdp.Session) error {
 	return errors.Join(
 		second(cdp.Call(ctx, c, page.Enable, page.EnableParams{})),
 		second(cdp.Call(ctx, c, target.SetAutoAttach, target.SetAutoAttachParams{
@@ -118,8 +120,10 @@ func (t *Tab) onEvent(c *cdpconn.Session, method string, params jsonv2.Value) {
 		t.mu.Unlock()
 		go func() {
 			ctx, cancel := context.WithTimeout(t.s.context(), actionTimeout)
-			t.setup(ctx, child)
-			cdp.Call(ctx, child, runtime.RunIfWaitingForDebugger, cdp.Empty{})
+			b := &cdpconn.Batch{Session: child}
+			t.setup(ctx, b)
+			cdp.Call(ctx, b, runtime.RunIfWaitingForDebugger, cdp.Empty{})
+			b.Wait()
 			cancel()
 			<-child.Done()
 			t.mu.Lock()
@@ -303,14 +307,23 @@ func (t *Tab) Settle(ctx context.Context) error {
 }
 
 // HandleDialog answers the open dialog. text is only used by prompts.
-func (s *Session) HandleDialog(ctx context.Context, accept bool, text string) (err error) {
+func (s *Session) HandleDialog(ctx context.Context, accept bool, text string) error {
+	return s.handleDialog(ctx, "handle_dialog", false, accept, text)
+}
+
+// HumanDialog is HandleDialog for the web UI, so human control does not refuse it.
+func (s *Session) HumanDialog(ctx context.Context, accept bool, text string) error {
+	return s.handleDialog(ctx, "human_dialog", true, accept, text)
+}
+
+func (s *Session) handleDialog(ctx context.Context, action string, byHuman, accept bool, text string) (err error) {
 	start := time.Now()
-	defer func() { s.record(start, "handle_dialog", fmt.Sprintf("accept=%t", accept), err) }()
+	defer func() { s.record(start, action, fmt.Sprintf("accept=%t", accept), err) }()
 	s.mu.Lock()
 	t, human := s.active, s.human
 	s.lastUsed = time.Now()
 	s.mu.Unlock()
-	if human {
+	if human && !byHuman {
 		return ErrHumanControl
 	}
 	if t == nil {

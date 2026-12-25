@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1" # Chromium security updates only arrive by rebuilding
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A cancelled run on main or a tag could skip a publish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/denysvitali/browser-mcp
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          files=$(gofmt -l .)
+          [ -z "$files" ] || { echo "Not gofmt-ed: $files"; exit 1; }
+      - run: go vet ./...
+      # Ubuntu's AppArmor denies the unprivileged user namespaces that
+      # Chromium's sandbox needs.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: go test -race ./...
+        env:
+          BROWSER_MCP_CHROMIUM: /opt/google/chrome/chrome
+
+  image:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          # Native arm runners are free because this repository is public.
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          pull: true
+          # The cached apt layer would defeat the weekly rebuild.
+          no-cache: ${{ github.event_name == 'schedule' }}
+          provenance: false # not supported by the docker exporter
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+          tags: browser-mcp:test
+          outputs: |
+            type=docker
+            type=oci,dest=${{ runner.temp }}/image-${{ matrix.arch }}.tar
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+      # Chromium's sandbox needs unprivileged user namespaces. The seccomp
+      # profile allows them inside the container, but Ubuntu's AppArmor
+      # restriction applies to the whole host and must be lifted there.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: e2e/run-container.sh browser-mcp:test
+      # Later jobs use exactly the image tested here instead of rebuilding.
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image-${{ matrix.arch }}.tar
+          compression-level: 0 # layers are already compressed
+          retention-days: 1
+
+  publish:
+    needs: [test, image]
+    if: github.event_name == 'push' || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false # a tag on an old release must not move latest
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - name: Push both architectures as one multi-arch image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          refs=()
+          for arch in amd64 arm64; do
+            digest=$(skopeo inspect --format '{{.Digest}}' "oci-archive:image-$arch.tar")
+            skopeo copy --preserve-digests "oci-archive:image-$arch.tar" "docker://$IMAGE@$digest"
+            refs+=("$IMAGE@$digest")
+          done
+          tags=()
+          while read -r tag; do tags+=(-t "$tag"); done <<<"$TAGS"
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+
+  # Real sites change and block bots, so this never gates anything.
+  live:
+    needs: image
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: image-amd64
+      - run: skopeo copy oci-archive:image-amd64.tar docker-daemon:browser-mcp:test
+      # See the image job.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: e2e/run-container.sh browser-mcp:test -run Live
+        env:
+          E2E_LIVE: "1"
+          E2E_ARTIFACTS: ${{ runner.temp }}/live
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: live-screenshots
+          path: ${{ runner.temp }}/live

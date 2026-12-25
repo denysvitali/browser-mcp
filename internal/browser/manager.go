@@ -146,7 +146,8 @@ func (m *Manager) onRootEvent(method string, params jsonv2.Value) {
 		return
 	}
 	var ev target.EventAttachedToTarget
-	if jsonv2.Unmarshal(params, &ev) != nil {
+	// initDownloads' browser sessions are announced here too.
+	if jsonv2.Unmarshal(params, &ev) != nil || ev.TargetInfo.Type != "page" {
 		return
 	}
 	m.mu.Lock()
@@ -296,7 +297,7 @@ func (m *Manager) reapIdle() {
 			return
 		case <-t.C:
 			for _, s := range m.All() {
-				if s.idle() > m.opt.IdleTimeout {
+				if s.Idle() > m.opt.IdleTimeout {
 					m.log.Info("session expired", "session", s.ID)
 					s.Close()
 				}

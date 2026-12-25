@@ -203,23 +203,32 @@ func (s *Session) Done() <-chan struct{} { return s.done }
 
 // Call implements cdp.Session.
 func (s *Session) Call(ctx context.Context, method string, params, result any) error {
+	wait, err := s.send(ctx, method, params, result)
+	if err != nil {
+		return err
+	}
+	return wait()
+}
+
+// send writes a command; wait blocks for its reply.
+func (s *Session) send(ctx context.Context, method string, params, result any) (wait func() error, err error) {
 	if err := ctx.Err(); err != nil {
-		return context.Cause(ctx)
+		return nil, context.Cause(ctx)
 	}
 	raw, err := jsonv2.Marshal(params)
 	if err != nil {
-		return fmt.Errorf("%s: %w", method, err)
+		return nil, fmt.Errorf("%s: %w", method, err)
 	}
 	c := s.conn
 	ch := make(chan reply, 1)
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return ErrClosed
+		return nil, ErrClosed
 	}
 	if s.isStopped() {
 		c.mu.Unlock()
-		return ErrDetached
+		return nil, ErrDetached
 	}
 	c.nextID++
 	id := c.nextID
@@ -234,21 +243,48 @@ func (s *Session) Call(ctx context.Context, method string, params, result any) e
 	}
 	if err != nil {
 		c.forget(id)
-		return fmt.Errorf("%s: %w", method, err)
+		return nil, fmt.Errorf("%s: %w", method, err)
 	}
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			return fmt.Errorf("%s: %w", method, r.err)
+	return func() error {
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				return fmt.Errorf("%s: %w", method, r.err)
+			}
+			if result == nil || len(r.result) == 0 {
+				return nil
+			}
+			return jsonv2.Unmarshal(r.result, result, jsonv2.AllowInvalidUTF8(true))
+		case <-ctx.Done():
+			c.forget(id)
+			return fmt.Errorf("%s: %w", method, context.Cause(ctx))
 		}
-		if result == nil || len(r.result) == 0 {
-			return nil
-		}
-		return jsonv2.Unmarshal(r.result, result, jsonv2.AllowInvalidUTF8(true))
-	case <-ctx.Done():
-		c.forget(id)
-		return fmt.Errorf("%s: %w", method, context.Cause(ctx))
+	}, nil
+}
+
+// Batch sends commands in order without waiting for replies, whose results are
+// discarded. A target paused at start may answer only once it is resumed.
+type Batch struct {
+	*Session
+	waits []func() error
+}
+
+// Call implements cdp.Session. Errors from the browser surface in Wait.
+func (b *Batch) Call(ctx context.Context, method string, params, _ any) error {
+	wait, err := b.send(ctx, method, params, nil)
+	if err == nil {
+		b.waits = append(b.waits, wait)
 	}
+	return err
+}
+
+// Wait blocks until every command was answered.
+func (b *Batch) Wait() error {
+	var errs []error
+	for _, wait := range b.waits {
+		errs = append(errs, wait())
+	}
+	return errors.Join(errs...)
 }
 
 func (c *Conn) forget(id int64) {

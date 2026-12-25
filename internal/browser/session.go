@@ -56,6 +56,7 @@ type Session struct {
 	frames    map[cdp.FrameID]bool // every frame the session ever had
 	human     bool
 	log       []LogEntry
+	cast      screencast
 	changed   chan struct{} // closed and replaced whenever observable state changes
 }
 
@@ -307,7 +308,9 @@ func (s *Session) touch() {
 	s.mu.Unlock()
 }
 
-func (s *Session) idle() time.Duration {
+// Idle is how long the session has been unused; zero while busy or controlled
+// by a human.
+func (s *Session) Idle() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.human || len(s.act) > 0 {

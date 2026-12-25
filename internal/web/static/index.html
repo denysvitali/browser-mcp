@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Browser sessions</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <p id="offline" class="offline" role="status" hidden>Cannot reach the server. Retrying…</p>
+  <main id="main"></main>
+  <p id="toast" class="toast" role="status"></p>
+  <noscript>This page needs JavaScript.</noscript>
+
+  <template id="overview">
+    <header class="top">
+      <h1>Browser sessions</h1>
+      <span class="muted" data-id="count"></span>
+    </header>
+    <ul class="grid" data-id="grid"></ul>
+    <div class="empty" data-id="empty" hidden>
+      <h2>No open sessions</h2>
+      <p>Sessions appear here as soon as an agent opens a browser.</p>
+    </div>
+  </template>
+
+  <template id="card">
+    <li>
+      <a class="card">
+        <span class="thumb"><canvas aria-hidden="true"></canvas></span>
+        <span class="card-body">
+          <span class="row"><strong class="clip" data-id="name"></strong><span class="badge" data-id="status"></span></span>
+          <span class="clip" data-id="title"></span>
+          <span class="clip muted small" data-id="url"></span>
+          <span class="row small muted card-foot"><span class="clip" data-id="action"></span><span class="clip owner" data-id="owner"></span></span>
+        </span>
+      </a>
+    </li>
+  </template>
+
+  <template id="detail">
+    <header class="top">
+      <a class="back" href="#/">All sessions</a>
+      <h1 class="clip" data-id="name"></h1>
+      <span class="badge" data-id="status"></span>
+      <span class="muted clip" data-id="meta"></span>
+      <span class="actions">
+        <button class="primary" data-id="take">Take over</button>
+        <button class="primary" data-id="give" hidden>Give back</button>
+        <button class="danger" data-id="kill">Kill</button>
+      </span>
+    </header>
+    <div class="columns">
+      <section class="viewer" data-id="viewer" aria-label="Live view">
+        <ul class="tabs" data-id="tabs" aria-label="Tabs"></ul>
+        <p class="address clip small" data-id="address"></p>
+        <div class="control-bar" data-id="bar" hidden>
+          <p><strong>You are in control.</strong> The agent is paused. <span class="keys">Ctrl+Shift+Period releases the keyboard.</span></p>
+          <button data-id="keyboard" class="touch-only">Keyboard</button>
+        </div>
+        <form class="dialog" data-id="dialog" hidden>
+          <p class="muted small" data-id="dialogKind"></p>
+          <p class="dialog-text" data-id="dialogText"></p>
+          <input data-id="dialogInput" aria-label="Answer" autocomplete="off">
+          <div class="actions">
+            <button type="submit" class="primary" data-id="accept"></button>
+            <button type="button" data-id="dismiss"></button>
+          </div>
+        </form>
+        <div class="stage" data-id="stage">
+          <canvas data-id="screen" role="img" width="1280" height="800"></canvas>
+          <textarea data-id="sink" aria-label="Keyboard input for the remote page" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" hidden></textarea>
+          <p class="notice" data-id="notice" hidden></p>
+        </div>
+      </section>
+      <aside>
+        <section>
+          <h2>Activity</h2>
+          <ol class="log" data-id="log" tabindex="0" aria-label="Activity, newest first"></ol>
+        </section>
+        <section>
+          <h2>Downloads</h2>
+          <ul class="downloads" data-id="downloads"></ul>
+        </section>
+      </aside>
+    </div>
+    <dialog data-id="confirm" aria-labelledby="confirm-title">
+      <form method="dialog">
+        <h2 id="confirm-title">Kill this session?</h2>
+        <p>The agent loses the browser, its tabs, logins and downloads. This cannot be undone.</p>
+        <div class="actions">
+          <button value="cancel" autofocus>Cancel</button>
+          <button value="kill" class="danger">Kill session</button>
+        </div>
+      </form>
+    </dialog>
+  </template>
+</body>
+</html>
