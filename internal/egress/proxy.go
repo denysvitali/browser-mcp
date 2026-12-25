@@ -42,6 +42,9 @@ type Proxy struct {
 	log     *slog.Logger
 	forward *httputil.ReverseProxy
 
+	mu       sync.Mutex
+	failures map[string]string // latest message by host:port
+
 	// Replaced in tests.
 	lookup         func(ctx context.Context, host string) ([]netip.Addr, error)
 	halfClosedIdle time.Duration
@@ -103,14 +106,35 @@ func (e *blockedError) Error() string {
 	return fmt.Sprintf("%s is blocked: %s is %s", e.host, e.addr, e.reason)
 }
 
+// maxFailures bounds the memory a page can use by requesting many hosts.
+const maxFailures = 1000
+
+// Failure returns what went wrong with the latest connection to host:port, or
+// "". Browsers do not show the proxy's answer to a CONNECT.
+func (p *Proxy) Failure(hostport string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.failures[hostport]
+}
+
+func (p *Proxy) remember(hostport, msg string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failures == nil || len(p.failures) >= maxFailures {
+		p.failures = map[string]string{}
+	}
+	p.failures[hostport] = msg
+}
+
 // fail reports err to the client. Internal addresses and resolver details go
 // only to the log, since the reader is untrusted.
 func (p *Proxy) fail(w http.ResponseWriter, host string, err error) {
 	w.Header().Set("Cache-Control", "no-store")
 	if blocked, ok := errors.AsType[*blockedError](err); ok {
 		p.log.Warn("egress blocked", "host", host, "addr", blocked.addr, "reason", blocked.reason)
-		http.Error(w, fmt.Sprintf("Blocked by browser-mcp: %s points to %s. This browser can only reach the public internet.",
-			host, blocked.reason), http.StatusForbidden)
+		msg := fmt.Sprintf("Blocked by browser-mcp: %s points to %s. This browser can only reach the public internet.", host, blocked.reason)
+		p.remember(host, msg)
+		http.Error(w, msg, http.StatusForbidden)
 		return
 	}
 	p.log.Info("egress failed", "host", host, "err", err)
@@ -118,6 +142,7 @@ func (p *Proxy) fail(w http.ResponseWriter, host string, err error) {
 	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		msg = "Could not resolve " + host + "."
 	}
+	p.remember(host, msg)
 	http.Error(w, msg, http.StatusBadGateway)
 }
 

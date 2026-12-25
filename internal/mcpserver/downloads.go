@@ -61,7 +61,7 @@ func (s *server) describeDownloads(ctx context.Context, sess *browser.Session) s
 		if sums[i] == nil {
 			continue
 		}
-		fmt.Fprintf(&b, "  size: %d bytes\n  sha256: %s\n  url: %s\n", d.Received, sums[i].wait(ctx),
+		fmt.Fprintf(&b, "  id: %s\n  size: %d bytes\n  sha256: %s\n  url: %s\n", d.ID, d.Received, sums[i].wait(ctx),
 			base.JoinPath("downloads", sess.ID, d.ID, url.PathEscape(d.Name)))
 	}
 	b.WriteString("URLs work only for you (the same client) and until the session closes.")

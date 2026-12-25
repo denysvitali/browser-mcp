@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/denysvitali/browser-mcp/internal/browser"
@@ -23,6 +25,9 @@ func formatState(st browser.State) string {
 	} else {
 		fmt.Fprintf(&b, "URL: %s\nTitle: %q\n", cut(st.URL, maxURL), cut(st.Title, maxText))
 	}
+	if st.Status != 0 {
+		fmt.Fprintf(&b, "HTTP status: %d %s\n", st.Status, http.StatusText(st.Status))
+	}
 	if st.Loading {
 		b.WriteString("Still loading.\n")
 	}
@@ -39,9 +44,10 @@ func formatState(st browser.State) string {
 	if len(st.Tabs) > 1 {
 		b.WriteString(formatTabs(st.Tabs))
 	}
-	ds := st.Downloads
+	// Older ones were reported before.
+	ds := slices.DeleteFunc(slices.Clone(st.Downloads), func(d browser.Download) bool { return !d.Recent && d.State != "inProgress" })
 	if n := len(ds) - maxListDownloads; n > 0 {
-		fmt.Fprintf(&b, "%d earlier downloads, see downloads.\n", n)
+		fmt.Fprintf(&b, "%d more downloads, see downloads.\n", n)
 		ds = ds[n:]
 	}
 	for _, d := range ds {

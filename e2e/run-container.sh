@@ -11,6 +11,7 @@ id=$(docker run -d --network host \
     -e BROWSER_MCP_LISTEN=127.0.0.1:8080 \
     -e BROWSER_MCP_UI_LISTEN=127.0.0.1:8081 \
     -e BROWSER_MCP_ALLOW_NETWORKS=127.0.0.1/32,::1/128 \
+    -e BROWSER_MCP_ENABLE_WEBGL=true \
     "$image")
 trap 'code=$?; [ $code = 0 ] || docker logs "$id"; docker rm -f "$id" >/dev/null; exit $code' EXIT
 status=starting

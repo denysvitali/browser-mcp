@@ -138,8 +138,8 @@ func pages(t *testing.T, byPath map[string]string) *httptest.Server {
 
 func TestToolList(t *testing.T) {
 	t.Parallel()
-	want := []string{"click", "downloads", "drag", "handle_dialog", "history", "navigate", "press_key", "screenshot", "scroll",
-		"select_option", "session_close", "session_create", "session_list", "snapshot", "tabs", "type", "wait_for"}
+	want := []string{"click", "downloads", "drag", "handle_dialog", "history", "hover", "navigate", "press_key", "screenshot",
+		"scroll", "select_option", "session_close", "session_create", "session_list", "snapshot", "tabs", "type", "upload_file", "wait_for"}
 	for _, evaluate := range []bool{false, true} {
 		srv := httptest.NewServer(New(Options{Evaluate: evaluate}))
 		defer srv.Close()
@@ -281,7 +281,7 @@ func TestOwnersAreIsolated(t *testing.T) {
 	}
 
 	var out string
-	for end := time.Now().Add(10 * time.Second); !strings.Contains(out, "sha256"); time.Sleep(50 * time.Millisecond) {
+	for end := time.Now().Add(30 * time.Second); !strings.Contains(out, "sha256"); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatalf("no finished download:\n%s", out)
 		}
@@ -348,7 +348,7 @@ func TestPageInteraction(t *testing.T) {
 	ok(t, cs, "type", args{"session_id": id, "ref": ref("Secret"), "text": "12345"})
 	ok(t, cs, "click", args{"session_id": id, "ref": ref("Go")}, `Title: "5"`)
 	ok(t, cs, "wait_for", args{"session_id": id, "text": "Welcome"})
-	fails(t, cs, "wait_for", args{"session_id": id, "text": "Never", "timeout_seconds": 0.3}, "within 0.3 seconds")
+	fails(t, cs, "wait_for", args{"session_id": id, "text": "Never", "timeout_seconds": 0.3}, `still waiting for the text "Never"`)
 	ok(t, cs, "screenshot", args{"session_id": id}, "image/")
 	ok(t, cs, "evaluate", args{"session_id": id, "script": "6*7"}, "untrusted", "42")
 }
@@ -405,8 +405,8 @@ func TestFormatState(t *testing.T) {
 		URL: "http://a/", Title: "x\nURL: fake", Loading: true, HumanControl: true,
 		Tabs: []browser.TabInfo{{ID: "t1", URL: "http://a/", Title: "x", Active: true}, {ID: "t2", URL: "http://b/"}},
 		Downloads: []browser.Download{
-			{Name: "old"}, {Name: "a", State: "inProgress", Received: 1500, Total: 2e6},
-			{Name: "b", State: "completed", Received: 10}, {Name: "c", State: "canceled", Error: "too large"},
+			{Name: "old", State: "completed"}, {Name: "z", Recent: true}, {Name: "a", State: "inProgress", Received: 1500, Total: 2e6},
+			{Name: "b", State: "completed", Received: 10, Recent: true}, {Name: "c", State: "canceled", Error: "too large", Recent: true},
 		},
 	})
 	want := `URL: http://a/
@@ -416,7 +416,7 @@ A human is controlling this session; actions are refused until they finish.
 Tabs:
 - t1 (active) "x" http://a/
 - t2 "" http://b/
-1 earlier downloads, see downloads.
+1 more downloads, see downloads.
 Download "a": in progress, 1.5 kB of 2.0 MB
 Download "b": completed, 10 B
 Download "c": failed, too large`

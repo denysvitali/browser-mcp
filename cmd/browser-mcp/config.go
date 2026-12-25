@@ -20,6 +20,7 @@ type config struct {
 	UIListen       string // empty disables the UI
 	Chromium       string
 	NoSandbox      bool
+	WebGL          bool
 	DataDir        string
 	TrustedProxies []netip.Prefix
 	ClientIDHeader string
@@ -43,6 +44,7 @@ func loadConfig(lookup func(string) (string, bool)) (config, error) {
 		Listen:         setting(lookup, &errs, "LISTEN", ":8080", parseListen),
 		Chromium:       setting(lookup, &errs, "CHROMIUM", "/usr/bin/chromium", parseString),
 		NoSandbox:      setting(lookup, &errs, "NO_SANDBOX", "false", parseBool),
+		WebGL:          setting(lookup, &errs, "ENABLE_WEBGL", "false", parseBool),
 		DataDir:        setting(lookup, &errs, "DATA_DIR", os.TempDir(), parseString),
 		TrustedProxies: setting(lookup, &errs, "TRUSTED_PROXIES", "", parsePrefixes),
 		ClientIDHeader: setting(lookup, &errs, "CLIENT_ID_HEADER", "", parseHeader),

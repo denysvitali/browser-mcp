@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/target"
 
@@ -23,6 +24,8 @@ const maxLog = 200
 var (
 	ErrHumanControl = errors.New("a human is controlling this session from the web UI; try again later")
 	ErrDialogOpen   = errors.New("a JavaScript dialog is blocking the page; use handle_dialog")
+	ErrCrashed      = errors.New("the page crashed; load it again with history or navigate")
+	ErrTimeout      = errors.New("timed out: the page is busy or frozen; try again, or reload it with history")
 	errClosed       = errors.New("the session was closed")
 
 	// errInterrupted ends an action because a dialog opened. The action did
@@ -41,23 +44,26 @@ type Session struct {
 	proc      *process
 	contextID cdp.BrowserContextID
 	dir       string // downloads
+	uploads   string // files handed to pages
 	browser   *cdpconn.Session
 	act       chan struct{} // held by the running Do
 	done      chan struct{}
 	closeOnce sync.Once
 
-	mu        sync.Mutex
-	lastUsed  time.Time
-	tabs      []*Tab
-	active    *Tab
-	nextTab   int
-	nextRef   int
-	downloads []*Download          // unfiltered, see ownDownloads
-	frames    map[cdp.FrameID]bool // every frame the session ever had
-	human     bool
-	log       []LogEntry
-	cast      screencast
-	changed   chan struct{} // closed and replaced whenever observable state changes
+	mu         sync.Mutex
+	lastUsed   time.Time
+	lastDo     time.Time // start of the latest action that may change the page
+	tabs       []*Tab
+	active     *Tab
+	nextTab    int
+	nextUpload int
+	nextRef    int
+	downloads  []*Download          // unfiltered, see ownDownloads
+	frames     map[cdp.FrameID]bool // every frame the session ever had
+	human      bool
+	log        []LogEntry
+	cast       screencast
+	changed    chan struct{} // closed and replaced whenever observable state changes
 }
 
 // LogEntry is one agent action, shown in the UI.
@@ -73,6 +79,7 @@ type LogEntry struct {
 type State struct {
 	URL          string     `json:"url"`
 	Title        string     `json:"title"`
+	Status       int        `json:"status,omitempty"` // HTTP status of the page if it is an error
 	Loading      bool       `json:"loading,omitempty"`
 	Tabs         []TabInfo  `json:"tabs,omitempty"`
 	Dialog       *Dialog    `json:"dialog,omitempty"`
@@ -91,6 +98,15 @@ type TabInfo struct {
 func (s *Session) init(ctx context.Context) error {
 	if err := s.initDownloads(ctx); err != nil {
 		return err
+	}
+	// Nobody can answer a permission prompt, so pages would wait forever.
+	for _, name := range []string{"geolocation", "notifications", "camera", "microphone"} {
+		_, err := cdp.Call(ctx, s.proc.conn.Root(), browser.SetPermission, browser.SetPermissionParams{
+			Permission: &browser.PermissionDescriptor{Name: name}, Setting: browser.PermissionSettingDenied, BrowserContextID: s.contextID,
+		})
+		if err != nil {
+			return err
+		}
 	}
 	return s.openTab(ctx)
 }
@@ -165,6 +181,9 @@ func (s *Session) run(ctx context.Context, action, detail string, exclusive bool
 	s.mu.Lock()
 	s.lastUsed = time.Now()
 	human, tab := s.human, s.active
+	if exclusive && !human {
+		s.lastDo = start
+	}
 	s.mu.Unlock()
 	if exclusive && human {
 		return ErrHumanControl
@@ -180,14 +199,20 @@ func (s *Session) run(ctx context.Context, action, detail string, exclusive bool
 			return errClosed
 		}
 	}
-	stop, ok := tab.onDialog(func() { cancel(errInterrupted) })
-	if !ok {
-		return ErrDialogOpen
+	stop, err := tab.guard(action == "navigate" || action == "history", func(why error) { cancel(why) })
+	if err != nil {
+		return err
 	}
 	defer stop()
 	err = fn(ctx, tab)
-	if err != nil && context.Cause(ctx) == errInterrupted {
+	switch {
+	case err == nil:
+	case context.Cause(ctx) == errInterrupted:
 		return nil
+	case context.Cause(ctx) == ErrCrashed:
+		return ErrCrashed
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrTimeout
 	}
 	return err
 }
@@ -246,6 +271,9 @@ func (s *Session) State(ctx context.Context) State {
 		if info.Active {
 			st.URL, st.Title = info.URL, info.Title
 			st.Dialog, st.Loading = t.status()
+			t.mu.Lock()
+			st.Status = t.httpStatus
+			t.mu.Unlock()
 		}
 		st.Tabs = append(st.Tabs, info)
 	}
@@ -341,5 +369,6 @@ func (s *Session) dispose() {
 	s.closeOnce.Do(func() {
 		close(s.done)
 		os.RemoveAll(s.dir)
+		os.RemoveAll(s.uploads)
 	})
 }

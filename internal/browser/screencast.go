@@ -221,9 +221,9 @@ func (s *Session) Input(ctx context.Context, in HumanInput) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	// Chromium answers only after the page handled the event, which a dialog delays.
-	stop, ok := t.onDialog(func() { cancel(errInterrupted) })
-	if !ok {
-		return ErrDialogOpen
+	stop, err := t.guard(false, func(why error) { cancel(why) })
+	if err != nil {
+		return err
 	}
 	defer stop()
 	if err := dispatch(ctx, t.cdp); err != nil && context.Cause(ctx) != errInterrupted {

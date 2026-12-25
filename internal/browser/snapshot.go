@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/chromedp/cdproto/accessibility"
 	"github.com/chromedp/cdproto/cdp"
@@ -19,10 +20,14 @@ import (
 )
 
 const (
-	maxSnapshot  = 50_000 // characters
+	maxSnapshot  = 30_000 // characters per part
 	maxName      = 500
-	maxURL       = 100
-	maxTextRun   = 200 // neighbouring texts are joined until a line is this long
+	maxContext   = 12   // lines shown around a filter match
+	maxGroupName = 150  // longer names of groups just repeat their content
+	maxImages    = 12   // in a row; charts can have hundreds
+	maxMultiline = 5000 // of a text area
+	maxURL       = 80
+	maxTextRun   = 500 // neighbouring texts are joined until a line is this long
 	maxOptions   = 15
 	maxClickable = 10 // lines inside a clickable generic; larger ones only delegate events
 )
@@ -31,11 +36,12 @@ const (
 type SnapshotOptions struct {
 	Filter string // keep only lines containing this text, with their ancestors
 	Ref    string // start at this element
+	Part   int    // which part of a long snapshot, from 1; 0 means 1
 }
 
 // Snapshot describes the page as an indented outline with element refs.
 func (t *Tab) Snapshot(ctx context.Context, opt SnapshotOptions) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, actionTimeout)
+	ctx, cancel := context.WithTimeout(ctx, actionTimeout/2)
 	defer cancel()
 	var start *element
 	if opt.Ref != "" {
@@ -53,6 +59,7 @@ func (t *Tab) Snapshot(ctx context.Context, opt SnapshotOptions) (string, error)
 	doc, root := docs[frames[0].id], accessibility.NodeID("")
 	if start != nil {
 		if doc = docs[start.f.id]; doc != nil {
+			doc.full = true
 			root = doc.find(start.node)
 		}
 		if root == "" {
@@ -62,7 +69,19 @@ func (t *Tab) Snapshot(ctx context.Context, opt SnapshotOptions) (string, error)
 		root = doc.ax[0].NodeID
 	}
 	items := tidy(doc.build(root, scope{}))
-	return t.render(frames, items, opt.Filter), nil
+	if start != nil && len(items) == 1 && items[0].url != "" {
+		items[0].full = true
+	}
+	out, err := t.render(frames, items, opt)
+	if m, merr := cdp.Call(ctx, t.cdp, page.GetLayoutMetrics, cdp.Empty{}); err == nil && merr == nil && start == nil && opt.Filter == "" && opt.Part <= 1 {
+		if top, height, all := int(m.CSSVisualViewport.PageY), int(m.CSSVisualViewport.ClientHeight), int(m.CSSContentSize.Height); all > height+10 {
+			out = fmt.Sprintf("[The viewport shows %d-%d of %d px; more may load when scrolling.]\n%s", top, top+height, all, out)
+		}
+	}
+	if err == nil && frames[0].pdf {
+		out = "This is a PDF in Chromium's viewer, which does not expose the text. Read it with screenshot, moving with scroll or the page number field, or click the viewer's Download button and use downloads.\n" + out
+	}
+	return out, err
 }
 
 // loadPage reads all frames and their documents. It starts over if a navigation
@@ -89,32 +108,33 @@ func (t *Tab) loadPage(ctx context.Context) ([]*frame, map[cdp.FrameID]*document
 
 // document is the accessibility tree of one frame.
 type document struct {
-	f         *frame
-	ax        []*accessibility.Node
-	byID      map[accessibility.NodeID]*accessibility.Node
-	labels    map[string]bool // names of form controls, whose labels need no repeating
-	clickable map[cdp.BackendNodeID]bool
-	children  map[cdp.BackendNodeID]*document // by iframe element
+	f        *frame
+	ax       []*accessibility.Node
+	byID     map[accessibility.NodeID]*accessibility.Node
+	labels   map[string]bool // names of form controls, whose labels need no repeating
+	hints    map[cdp.BackendNodeID]hint
+	children map[cdp.BackendNodeID]*document // by iframe element
+	full     bool                            // do not shorten the text of fields
 }
 
 // loadDocs fetches all frames' trees. Only the top frame is required.
 func loadDocs(ctx context.Context, frames []*frame) (map[cdp.FrameID]*document, error) {
 	docs := make([]*document, len(frames))
-	clickable := map[*cdpconn.Session]map[cdp.BackendNodeID]bool{}
+	hints := map[*cdpconn.Session]map[cdp.BackendNodeID]hint{}
 	var mu sync.Mutex
 	var topErr error
 	var wg sync.WaitGroup
 	for i, f := range frames {
-		if clickable[f.session] == nil {
-			set := map[cdp.BackendNodeID]bool{}
-			clickable[f.session] = set
+		if hints[f.session] == nil {
+			set := map[cdp.BackendNodeID]hint{}
+			hints[f.session] = set
 			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(ctx, frameTimeout)
 				defer cancel()
-				loadClickable(ctx, f.session, set)
+				loadHints(ctx, f.session, set)
 			})
 		}
-		set := clickable[f.session]
+		set := hints[f.session]
 		wg.Go(func() {
 			ctx := ctx
 			if i > 0 {
@@ -159,35 +179,94 @@ func loadDocs(ctx context.Context, frames []*frame) (map[cdp.FrameID]*document, 
 	return byID, nil
 }
 
-// loadClickable finds elements with click listeners, which the accessibility
-// tree does not report, in all frames of a session.
-func loadClickable(ctx context.Context, c *cdpconn.Session, set map[cdp.BackendNodeID]bool) {
+// hint is what the accessibility tree does not tell about a node.
+type hint struct {
+	clicks  bool   // has a click listener, or looks clickable by its cursor
+	drags   bool   // can be dragged, or looks like it by its cursor
+	display string // CSS display
+	sort    string // aria-sort
+}
+
+// block reports whether the node starts a new line.
+func (h hint) block() bool {
+	return h.display != "" && !strings.HasPrefix(h.display, "inline") && h.display != "contents"
+}
+
+// loadHints collects the hints of all frames of a session.
+func loadHints(ctx context.Context, c *cdpconn.Session, hints map[cdp.BackendNodeID]hint) {
 	// The full result is large, so decode only what is needed.
 	var r struct {
+		Strings   []string `json:"strings"`
 		Documents []struct {
 			Nodes struct {
+				ParentIndex   []int               `json:"parentIndex"`
 				BackendNodeID []cdp.BackendNodeID `json:"backendNodeId"`
+				Attributes    [][]int             `json:"attributes"` // names and values alternate
 				IsClickable   struct {
 					Index []int `json:"index"`
 				} `json:"isClickable"`
 			} `json:"nodes"`
+			Layout struct {
+				NodeIndex []int   `json:"nodeIndex"`
+				Styles    [][]int `json:"styles"`
+			} `json:"layout"`
 		} `json:"documents"`
 	}
-	if c.Call(ctx, "DOMSnapshot.captureSnapshot", map[string]any{"computedStyles": []string{}}, &r) != nil {
+	if c.Call(ctx, "DOMSnapshot.captureSnapshot", map[string]any{"computedStyles": []string{"display", "cursor"}}, &r) != nil {
 		return
 	}
+	str := func(i int) string {
+		if i < 0 || i >= len(r.Strings) {
+			return ""
+		}
+		return r.Strings[i]
+	}
 	for _, d := range r.Documents {
-		for _, i := range d.Nodes.IsClickable.Index {
-			if i < len(d.Nodes.BackendNodeID) {
-				set[d.Nodes.BackendNodeID[i]] = true
+		n := d.Nodes
+		all, cursors := make([]hint, len(n.BackendNodeID)), make([]string, len(n.BackendNodeID))
+		for i, at := range d.Layout.NodeIndex {
+			if at < len(all) && i < len(d.Layout.Styles) && len(d.Layout.Styles[i]) == 2 {
+				all[at].display, cursors[at] = str(d.Layout.Styles[i][0]), str(d.Layout.Styles[i][1])
+			}
+		}
+		for i := range all {
+			// The cursor is inherited; the outermost element that sets it matters.
+			if i < len(n.ParentIndex) && n.ParentIndex[i] >= 0 && cursors[n.ParentIndex[i]] != cursors[i] {
+				switch c := cursors[i]; {
+				case c == "pointer":
+					all[i].clicks = true
+				case c == "grab" || c == "move" || strings.HasSuffix(c, "-resize"):
+					all[i].drags = true
+				}
+			}
+			if i >= len(n.Attributes) {
+				continue
+			}
+			for a := n.Attributes[i]; len(a) >= 2; a = a[2:] {
+				switch str(a[0]) {
+				case "draggable":
+					all[i].drags = all[i].drags || str(a[1]) == "true"
+				case "aria-sort":
+					all[i].sort = str(a[1])
+				}
+			}
+		}
+		for _, i := range n.IsClickable.Index {
+			if i < len(all) {
+				all[i].clicks = true
+			}
+		}
+		for i, h := range all {
+			if h != (hint{}) {
+				hints[n.BackendNodeID[i]] = h
 			}
 		}
 	}
 }
 
-func newDocument(f *frame, nodes []*accessibility.Node, clickable map[cdp.BackendNodeID]bool) *document {
+func newDocument(f *frame, nodes []*accessibility.Node, hints map[cdp.BackendNodeID]hint) *document {
 	d := &document{
-		f: f, ax: nodes, clickable: clickable,
+		f: f, ax: nodes, hints: hints,
 		byID:     make(map[accessibility.NodeID]*accessibility.Node, len(nodes)),
 		labels:   map[string]bool{},
 		children: map[cdp.BackendNodeID]*document{},
@@ -216,6 +295,9 @@ type item struct {
 	name     string
 	text     string // plain text, or an element's only content
 	attrs    []string
+	url      string  // of a link
+	full     bool    // show all of url
+	parts    []*item // texts and links that share this line; role and text are empty
 	key      nodeKey
 	f        *frame // set if the item gets a ref
 	children []*item
@@ -266,14 +348,23 @@ func (d *document) build(id accessibility.NodeID, in scope) []*item {
 		return nil
 	}
 	role := text(n.Role)
+	if role == "IframePresentational" { // role=presentation, which reCAPTCHA uses
+		role = "Iframe"
+	}
+	hint := d.hints[n.BackendDOMNodeID]
 	switch {
 	case noise[role]:
+		if role == "LineBreak" {
+			return []*item{{text: " "}}
+		}
 		return nil
-	case n.Ignored || role == "RootWebArea":
-		return d.buildChildren(n, in)
+	case strings.HasPrefix(role, "LayoutTable"):
+		return separate(tidy(d.buildChildren(n, in)), hintBlock)
+	case role == "RootWebArea", n.Ignored && !hint.drags:
+		return separate(tidy(d.buildChildren(n, in)), hint)
 	case role == "StaticText":
-		s := clean(text(n.Name))
-		if s == "" || strings.Contains(in.name, s) {
+		s := cleanText(text(n.Name))
+		if s == "" || strings.TrimSpace(s) != "" && strings.Contains(in.name, strings.TrimSpace(s)) {
 			return nil
 		}
 		return []*item{{text: s}}
@@ -288,11 +379,17 @@ func (d *document) build(id accessibility.NodeID, in scope) []*item {
 		it.role, role = "textbox", "textbox"
 	}
 
-	clicks := (focusable || d.clickable[n.BackendDOMNodeID]) && !interactive[role]
+	clicks := (focusable || hint.clicks || hint.drags) && !interactive[role]
 	if interactive[role] || targets[role] || clicks {
 		it.f = d.f
 	}
 	it.attrs = d.attrs(n, role, p, richText)
+	if hint.sort == "ascending" || hint.sort == "descending" {
+		it.attrs = append(it.attrs, "sorted="+hint.sort)
+	}
+	if role == "link" && !strings.HasPrefix(p["url"], "javascript:") {
+		it.url = p["url"]
+	}
 
 	switch role {
 	case "image":
@@ -327,8 +424,16 @@ func (d *document) build(id accessibility.NodeID, in scope) []*item {
 	} else if name == "" {
 		inner.name = in.name
 	}
-	it.children = tidy(d.buildChildren(n, inner))
-	if containers[role] && len(it.children) > 0 {
+	it.children = d.buildChildren(n, inner)
+	if containers[role] {
+		for _, c := range it.children { // short enough to read on one line
+			if c.apart && c.role == "" {
+				c.apart, c.text = false, " "+c.text+" "
+			}
+		}
+	}
+	it.children = tidy(it.children)
+	if len(it.children) > 0 && (containers[role] || !interactive[role] && len(name) > maxGroupName) {
 		it.name = ""
 	}
 
@@ -336,28 +441,38 @@ func (d *document) build(id accessibility.NodeID, in scope) []*item {
 	case role == "LabelText":
 		return d.label(it)
 	case role == "paragraph" && !clicks:
-		for _, c := range it.children {
-			c.apart = true
-		}
-		return it.children
+		return separate(it.children, hintBlock)
 	case !interactive[role] && !structural[role]:
 		switch {
-		case clicks && usefulClickable(it.children) && (d.clickable[n.BackendDOMNodeID] || len(it.children) > 0):
+		case hint.drags && usefulClickable(it.children):
+			it.role = "draggable"
+		case in.active && !focusable && name == "" && len(it.children) == 0: // decorates a control
+			return nil
+		case clicks && usefulClickable(it.children):
 			it.role = "clickable"
 		case name != "":
 			if role == "generic" {
 				it.role = "group"
 			}
 		default:
-			return it.children
+			return separate(it.children, hint)
 		}
 	}
 
 	if len(it.children) == 1 {
 		only := it.children[0]
 		switch {
-		case only.role == "":
-			it.text, it.children = only.text, nil
+		case only.role == "" && len(only.parts) == 0:
+			if it.children = nil; strings.TrimSpace(only.text) != it.name {
+				it.text = only.text
+			}
+		case only.role == "" && it.f == nil && len(it.attrs) == 0 && it.name == "":
+			it.parts, it.children = only.parts, nil
+		case role == "link" && only.role == "heading" && only.name == name && len(only.children) == 0:
+			it.attrs, it.children = append(it.attrs, "heading"), nil
+		case role == "heading" && only.role == "link" && only.name == name:
+			only.attrs = append(only.attrs, "heading")
+			return []*item{only}
 		case containers[role] && role != "row" && it.f == nil && len(it.attrs) == 0:
 			return []*item{only}
 		}
@@ -365,10 +480,28 @@ func (d *document) build(id accessibility.NodeID, in scope) []*item {
 	if role == "row" {
 		it.joinCells()
 	}
-	if it.name == "" && it.text == "" && it.f == nil && len(it.children) == 0 && len(it.attrs) == 0 && !containers[role] {
+	if it.name == "" && it.text == "" && it.f == nil && len(it.children)+len(it.parts) == 0 && len(it.attrs) == 0 && role != "cell" && role != "gridcell" {
 		return nil
 	}
 	return []*item{it}
+}
+
+var hintBlock = hint{display: "block"}
+
+// separate keeps the content of blocks from running into their neighbours.
+func separate(items []*item, h hint) []*item {
+	for _, it := range items {
+		switch {
+		case it.role != "" && !it.inlineLink():
+		case h.block():
+			it.apart = true
+		case h.display == "inline-block" || h.display == "inline-flex":
+			if it.role == "" && len(it.parts) == 0 {
+				it.text = " " + it.text + " "
+			}
+		}
+	}
+	return items
 }
 
 func (d *document) buildChildren(n *accessibility.Node, in scope) []*item {
@@ -386,15 +519,15 @@ func (d *document) label(it *item) []*item {
 	if plain && len(it.children) > 0 {
 		var parts []string
 		for _, c := range it.children {
-			parts = append(parts, c.text)
+			parts = append(parts, c.line(noRef))
 		}
-		it.name, it.children, it.f = strings.Join(parts, " "), nil, d.f
+		it.name, it.children, it.f = clean(strings.Join(parts, " ")), nil, d.f
 		if d.labels[it.name] {
 			return nil
 		}
 		return []*item{it}
 	}
-	return slices.DeleteFunc(it.children, func(c *item) bool { return c.role == "" && d.labels[c.text] })
+	return slices.DeleteFunc(it.children, func(c *item) bool { return c.role == "" && d.labels[clean(c.text)] })
 }
 
 func usefulClickable(children []*item) bool {
@@ -414,30 +547,119 @@ func count(items []*item) int {
 
 // joinCells puts a row of plain cells on one line.
 func (it *item) joinCells() {
-	var parts []string
-	for _, c := range it.children {
-		if !containers[c.role] || c.f != nil || len(c.children) > 0 || len(c.attrs) > 0 {
+	var parts []*item
+	filled := false
+	for i, c := range it.children {
+		inline := []*item{c}
+		if containers[c.role] {
+			if c.f != nil || len(c.children) > 0 || len(c.attrs) > 0 {
+				it.dropEmptyCells()
+				return
+			}
+			if inline = c.parts; inline == nil {
+				inline = []*item{{text: strings.TrimSpace(c.name + c.text)}}
+			}
+		} else if !c.inlineLink() {
+			it.dropEmptyCells()
 			return
 		}
-		parts = append(parts, c.name+c.text)
+		if i > 0 && filled {
+			parts = append(parts, &item{text: " | "})
+		}
+		for _, p := range inline {
+			filled = filled || p.role != "" || p.text != ""
+		}
+		parts = append(parts, inline...)
 	}
-	if len(parts) > 0 {
-		it.text, it.children = strings.Join(parts, " | "), nil
+	if it.children = nil; filled {
+		it.parts = parts
 	}
 }
 
-// tidy joins neighbouring texts, which inline markup splits up.
+func (it *item) dropEmptyCells() {
+	it.children = slices.DeleteFunc(it.children, func(c *item) bool {
+		return containers[c.role] && c.name+c.text == "" && c.f == nil && len(c.children)+len(c.parts)+len(c.attrs) == 0
+	})
+}
+
+// inlineLink reports whether the item is a link that fits into running text.
+func (it *item) inlineLink() bool {
+	return it.role == "link" && it.name != "" && it.text == "" && len(it.children)+len(it.attrs) == 0
+}
+
+func (it *item) size() int {
+	n := len(it.text) + len(it.name)
+	for _, p := range it.parts {
+		n += p.size()
+	}
+	return n
+}
+
+// tidy joins neighbouring texts, which inline markup splits up, and the links
+// among them. Links without prose around them, as in menus, keep their lines.
 func tidy(items []*item) []*item {
 	var out []*item
-	for _, it := range items {
-		if n := len(out); n > 0 && it.role == "" && out[n-1].role == "" &&
-			!it.apart && !out[n-1].apart && len(out[n-1].text) < maxTextRun {
-			out[n-1].text += " " + it.text
+	images := 0
+	for i := 0; i < len(items); {
+		if items[i].role != "image" {
+			images = 0
+		} else if images++; images > maxImages {
+			n := i
+			for i < len(items) && items[i].role == "image" {
+				i++
+			}
+			out = append(out, &item{text: fmt.Sprintf("… %d more images", i-n), apart: true})
 			continue
 		}
-		out = append(out, it)
+		var run []*item
+		size, prose := 0, false
+		for ; i < len(items); i++ {
+			it := items[i]
+			if it.role != "" && !it.inlineLink() || len(run) > 0 && (it.apart || run[len(run)-1].apart || size >= maxTextRun) {
+				break
+			}
+			size += it.size()
+			prose = prose || it.role == "" && (len(it.parts) > 0 || strings.Trim(it.text, "|·•/-–—,>» \n") != "")
+			run = append(run, it)
+		}
+		blank := !slices.ContainsFunc(run, func(it *item) bool { return it.role != "" || len(it.parts) > 0 || strings.TrimSpace(it.text) != "" })
+		switch {
+		case len(run) == 0:
+			out = append(out, items[i])
+			i++
+		case blank: // may still separate its neighbours one level up
+			if len(items) == len(run) {
+				out = append(out, &item{text: " "})
+			}
+		case len(run) == 1 || !prose:
+			out = append(out, run...)
+		default:
+			out = append(out, join(run))
+		}
 	}
 	return out
+}
+
+// join makes one line of texts and links.
+func join(run []*item) *item {
+	line := &item{apart: run[0].apart || run[len(run)-1].apart}
+	for _, it := range run {
+		parts := it.parts
+		if len(parts) == 0 {
+			parts = []*item{it}
+		}
+		for _, p := range parts {
+			if n := len(line.parts); n > 0 && p.role == "" && line.parts[n-1].role == "" {
+				line.parts[n-1] = &item{text: line.parts[n-1].text + p.text}
+				continue
+			}
+			line.parts = append(line.parts, p)
+		}
+	}
+	if len(line.parts) == 1 && line.parts[0].role == "" {
+		line.text, line.parts = line.parts[0].text, nil
+	}
+	return line
 }
 
 // options lists the choices of a native <select>.
@@ -496,21 +718,26 @@ func (d *document) attrs(n *accessibility.Node, role string, p map[string]string
 	if v := p["invalid"]; v != "" && v != "false" {
 		add("invalid")
 	}
-	if v := clean(text(n.Value)); v != "" && !richText {
+	v, limit := clean(text(n.Value)), maxName
+	if p["multiline"] == "true" {
+		v, limit = strings.ReplaceAll(strings.TrimRightFunc(strings.TrimLeft(text(n.Value), "\n"), unicode.IsSpace), "\n", `\n`), maxMultiline
+	}
+	if d.full {
+		limit = maxSnapshot
+	}
+	if v != "" && !richText {
 		if strings.Trim(v, "•") == "" {
 			v = "•••" // a password; not even its length is anyone's business
 		}
 		if interactive[role] || role == "progressbar" || role == "meter" {
-			add(`value="` + clip(v, maxName) + `"`)
+			add(`value="` + clip(v, limit) + `"`)
 		}
 	}
 	if role == "slider" {
 		add("range=" + p["valuemin"] + ".." + p["valuemax"])
 	}
-	if role == "link" && p["url"] != "" && !strings.HasPrefix(p["url"], "javascript:") {
-		add("url=" + shortURL(p["url"], d.f.url))
-	}
-	if v := clean(text(n.Description)); v != "" && v != clean(text(n.Name)) && interactive[role] {
+	name := clean(text(n.Name))
+	if v := clean(text(n.Description)); v != "" && v != name && interactive[role] && (role != "link" || name == "") {
 		add(`description="` + clip(v, maxName) + `"`)
 	}
 	return out
@@ -537,14 +764,39 @@ func text(v *accessibility.Value) string {
 }
 
 // clean collapses white space and drops icon font glyphs.
-func clean(s string) string {
-	s = strings.Map(func(r rune) rune {
+func clean(s string) string { return strings.Join(strings.Fields(dropGlyphs(s)), " ") }
+
+func dropGlyphs(s string) string {
+	return strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.Co, r) || unicode.Is(unicode.Cf, r) && r != '\u200d' {
 			return -1
 		}
 		return r
 	}, s)
-	return strings.Join(strings.Fields(s), " ")
+}
+
+// cleanText is clean for a run of text, whose ends tell whether it touches its
+// neighbours. Chromium keeps line breaks only where they are visible, as in
+// <pre>, and then the other white space matters as well.
+func cleanText(s string) string {
+	s = dropGlyphs(s)
+	if strings.Contains(s, "\n") {
+		return strings.ReplaceAll(s, "\u00a0", " ")
+	}
+	c := strings.Join(strings.Fields(s), " ")
+	if c == "" {
+		if s == "" {
+			return ""
+		}
+		return " "
+	}
+	if first, _ := utf8.DecodeRuneInString(s); unicode.IsSpace(first) {
+		c = " " + c
+	}
+	if last, _ := utf8.DecodeLastRuneInString(s); unicode.IsSpace(last) {
+		c += " "
+	}
+	return c
 }
 
 func clip(s string, n int) string {
@@ -558,64 +810,124 @@ func clip(s string, n int) string {
 	return s
 }
 
-// shortURL drops the origin if it is the same as that of base.
+// shortURL makes a link's target recognisable in few characters: it drops the
+// parts shared with base, and a long query, which is mostly tracking.
 func shortURL(u, base string) string {
+	base, _, _ = strings.Cut(base, "#")
+	if rest, ok := strings.CutPrefix(u, base); ok && strings.HasPrefix(rest, "#") {
+		return clip(rest, maxURL)
+	}
 	if i := strings.Index(base, "://"); i > 0 {
 		origin := base
-		if j := strings.IndexAny(base[i+3:], "/?#"); j >= 0 {
+		if j := strings.IndexAny(base[i+3:], "/?"); j >= 0 {
 			origin = base[:i+3+j]
 		}
 		if rest, ok := strings.CutPrefix(u, origin); ok && strings.HasPrefix(rest, "/") {
 			u = rest
 		}
 	}
+	if i := strings.IndexByte(u, '?'); i >= 0 && len(u) > maxURL {
+		u = clip(u[:i], maxURL-2) + "?…"
+	}
 	return clip(u, maxURL)
 }
 
-// line formats the item without its ref, which goes between the two parts.
-func (it *item) line() (head, tail string) {
-	if it.role == "" {
-		return it.text, ""
+// line formats the item. ref names the refs of the item and its parts.
+func (it *item) line(ref func(*item) string) string {
+	var b, body strings.Builder
+	if it.role != "" {
+		role := it.role
+		if s := roleNames[role]; s != "" {
+			role = s
+		}
+		b.WriteString(strings.ToLower(role))
+		if it.name != "" {
+			b.WriteString(` "` + clip(it.name, maxName) + `"`)
+		}
+		if name := ref(it); name != "" {
+			b.WriteString(" [" + name + "]")
+		}
+		for _, a := range it.attrs {
+			b.WriteString(" " + a)
+		}
+		if it.full {
+			b.WriteString(" url=" + it.url)
+		} else if it.url != "" {
+			b.WriteString(" url=" + shortURL(it.url, it.f.url))
+		}
 	}
-	head = it.role
-	if s := roleNames[it.role]; s != "" {
-		head = s
+	body.WriteString(it.text)
+	for i, p := range it.parts {
+		if p.role == "" {
+			body.WriteString(p.text)
+			continue
+		}
+		if i > 0 && it.parts[i-1].role != "" {
+			body.WriteByte(' ')
+		}
+		body.WriteString("[" + clip(p.name, maxName) + "][" + ref(p) + "]")
 	}
-	head = strings.ToLower(head)
-	if it.name != "" {
-		head += ` "` + clip(it.name, maxName) + `"`
+	text := tidyLine(body.String()) // not the rest, as values keep their indentation
+	if b.Len() > 0 && text != "" {
+		b.WriteString(": ")
 	}
-	for _, a := range it.attrs {
-		tail += " " + a
-	}
-	if it.text != "" {
-		tail += ": " + it.text
-	}
-	return head, tail
+	return b.String() + text
 }
 
-// prune keeps items that contain the text, and their ancestors.
+// tidyLine removes doubled spaces, except in preformatted text.
+func tidyLine(s string) string {
+	if !strings.Contains(s, "\n") {
+		return strings.Join(strings.Fields(s), " ")
+	}
+	lines := strings.Split(strings.Trim(s, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimRightFunc(l, unicode.IsSpace)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func noRef(*item) string { return "" }
+
+// prune keeps items that contain the text, with enough around them to make
+// sense: their ancestors, the rest of a short row or list item, and what follows
+// a heading.
 func prune(items []*item, filter string) []*item {
 	var out []*item
+	follow := 0
 	for _, it := range items {
+		whole := it.children
+		matches := strings.Contains(strings.ToLower(it.line(noRef)), filter)
 		it.children = prune(it.children, filter)
-		head, tail := it.line()
-		if len(it.children) > 0 || strings.Contains(strings.ToLower(head+tail), filter) {
-			out = append(out, it)
+		switch {
+		case len(it.children) > 0 && (it.role == "row" || it.role == "listitem") && count(whole) <= maxContext:
+			it.children = whole
+		case matches && it.role == "heading":
+			follow = maxContext
+		case matches && it.role != "row" && it.role != "listitem":
+			follow = max(follow, 3) // such as the price below a product's name
+		case matches || len(it.children) > 0:
+		case follow > 0 && it.role != "heading" && 1+count(whole) <= follow:
+			it.children = whole
+			follow -= 1 + count(whole)
+		default:
+			follow = 0
+			continue
 		}
+		out = append(out, it)
 	}
 	return out
 }
 
-// render prints the outline and assigns refs to the lines it prints.
-func (t *Tab) render(frames []*frame, items []*item, filter string) string {
-	if filter = strings.ToLower(clean(filter)); filter != "" {
+// render prints one part of the outline and assigns refs to its lines.
+func (t *Tab) render(frames []*frame, items []*item, opt SnapshotOptions) (string, error) {
+	if filter := strings.ToLower(clean(opt.Filter)); filter != "" {
 		if items = prune(items, filter); len(items) == 0 {
-			return fmt.Sprintf("Nothing on the page matches the filter %q.", filter)
+			return fmt.Sprintf("Nothing on the page matches the filter %q.", filter), nil
 		}
 	}
+	items = slices.DeleteFunc(items, func(it *item) bool { return it.role == "" && it.line(noRef) == "" })
 	if len(items) == 0 {
-		return "The page is empty."
+		return "There is no readable content: the page is blank, still rendering, or drawn as pixels. Try wait_for or screenshot.", nil
 	}
 
 	// Same lock order as in Settle.
@@ -635,48 +947,54 @@ func (t *Tab) render(frames []*frame, items []*item, filter string) string {
 		}
 		names[r.nodeKey] = name
 	}
+	assign := func(it *item) string {
+		if it.f == nil || it.key.node == 0 {
+			return ""
+		}
+		name := names[it.key]
+		if name == "" {
+			t.s.nextRef++
+			name = fmt.Sprintf("e%d", t.s.nextRef)
+			names[it.key] = name
+		}
+		t.refs[name] = ref{it.key, it.f}
+		return name
+	}
+	// Stands in for refs when measuring, so that parts split the same way
+	// whether or not their refs were assigned before.
+	measure := func(*item) string { return "e0000" }
 
+	want := max(opt.Part, 1)
 	var b strings.Builder
-	size, cut := 0, 0
+	part, size := 1, 0
 	var write func([]*item, int)
 	write = func(items []*item, depth int) {
 		for _, it := range items {
-			if cut > 0 {
-				cut += 1 + count(it.children)
-				continue
+			margin := strings.Repeat("  ", depth)
+			line := func(ref func(*item) string) string {
+				return margin + "- " + strings.ReplaceAll(it.line(ref), "\n", "\n"+margin+"  ")
 			}
-			head, tail := it.line()
-			line := strings.Repeat("  ", depth) + "- " + head
-			if it.f != nil && it.key.node != 0 {
-				name := names[it.key]
-				if name == "" {
-					t.s.nextRef++
-					name = fmt.Sprintf("e%d", t.s.nextRef)
-					names[it.key] = name
-				}
-				t.refs[name] = ref{it.key, it.f}
-				line += " [" + name + "]"
-			}
-			line += tail + "\n"
-			n := len([]rune(line))
-			if size+n > maxSnapshot {
-				if size == 0 {
-					line, n = clip(line, maxSnapshot)+"\n", maxSnapshot
-				} else {
-					cut = 1 + count(it.children)
-					continue
-				}
+			n := utf8.RuneCountInString(line(measure)) + 1
+			if size > 0 && size+n > maxSnapshot {
+				part, size = part+1, 0
 			}
 			size += n
-			b.WriteString(line)
+			if part == want {
+				b.WriteString(clip(line(assign), maxSnapshot) + "\n")
+			}
 			write(it.children, depth+1)
 		}
 	}
 	write(items, 0)
-	if cut > 0 {
-		fmt.Fprintf(&b, "[Snapshot cut at %d characters: %d more lines not shown. Use filter to find specific text, or ref to look inside one element.]\n", maxSnapshot, cut)
+	switch {
+	case want > part:
+		return "", fmt.Errorf("the snapshot has only %d part(s)", part)
+	case want < part:
+		fmt.Fprintf(&b, "[Part %d of %d. Pass part=%d for more, filter to find specific text, or ref to look inside one element.]\n", want, part, want+1)
+	case part > 1:
+		fmt.Fprintf(&b, "[Part %d of %d, the last.]\n", want, part)
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 // Shadow roots are searched separately because innerText leaves them out.

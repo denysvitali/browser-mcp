@@ -236,3 +236,32 @@ func TestPrivateNetworkIsBlocked(t *testing.T) {
 		t.Fatalf("%d requests reached the private server", n)
 	}
 }
+
+func TestUploadAndHover(t *testing.T) {
+	b := open(t)
+	b.call("navigate", args{"url": serve(t, "127.0.0.1", page(`<title>Upload</title>
+		<div onmouseenter="document.querySelector('p').textContent = 'Menu open'" style="cursor:pointer">Menu</div><p></p>
+		<input id="picker" type="file" style="display:none" onchange="this.files[0].text().then(s => document.title = this.files[0].name + '=' + s)">
+		<button onclick="document.getElementById('picker').click()">Attach</button>`)).URL})
+	snap := b.snapshot()
+	var menu string
+	for _, e := range elements(snap) {
+		if e.role == "clickable" {
+			menu = e.ref
+		}
+	}
+	b.call("hover", args{"ref": menu})
+	mustContain(t, b.snapshot(), "Menu open")
+	b.call("upload_file", args{"ref": b.ref("button", "Attach"), "files": []args{{"name": "note.txt", "text": "hi"}}})
+	b.call("wait_for", args{"text": "Attach"})
+	mustContain(t, b.snapshot(), "note.txt=hi")
+}
+
+// Needs BROWSER_MCP_ENABLE_WEBGL, whose renderer is a separate library in the image.
+func TestWebGL(t *testing.T) {
+	b := open(t)
+	b.call("navigate", args{"url": serve(t, "127.0.0.1", page(`<p></p><script>
+		const gl = document.createElement('canvas').getContext('webgl')
+		document.querySelector('p').textContent = gl ? 'WebGL works' : 'No WebGL'</script>`)).URL})
+	mustContain(t, b.snapshot(), "WebGL works")
+}

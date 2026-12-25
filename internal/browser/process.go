@@ -59,6 +59,9 @@ func startProcess(ctx context.Context, opt Options) (*process, error) {
 			"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 		)
 	}
+	if opt.WebGL {
+		args = append(args, "--enable-unsafe-swiftshader") // "unsafe": compiles shaders from the page in the GPU process
+	}
 	if opt.NoSandbox {
 		args = append(args, "--no-sandbox")
 	}

@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/cdp/jsonv2"
 	"github.com/chromedp/cdproto/emulation"
+	"github.com/chromedp/cdproto/inspector"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
@@ -28,13 +31,19 @@ type Tab struct {
 	targetID target.ID
 	cdp      *cdpconn.Session
 
-	mu      sync.Mutex
-	frames  map[cdp.FrameID]*cdpconn.Session // out-of-process iframes only
-	loading bool
-	dialog  *Dialog
-	onDlg   map[int]func()
-	nextDlg int
-	refs    map[string]ref // last assigned element refs, see snapshot.go
+	mu          sync.Mutex
+	frames      map[cdp.FrameID]*cdpconn.Session // out-of-process iframes only
+	loading     bool
+	fresh       bool // the latest load has produced a new document
+	ready       bool // the document is parsed
+	httpStatus  int  // of the document, if it is an error
+	statusKnown bool
+	quiet       bool // its network activity has died down once, so scripts likely rendered
+	crashed     bool
+	dialog      *Dialog
+	onStop      map[int]func(error) // called when a dialog or crash blocks the page
+	nextID      int
+	refs        map[string]ref // last assigned element refs, see snapshot.go
 }
 
 // Dialog is an open alert, confirm, prompt or beforeunload dialog.
@@ -50,7 +59,7 @@ func on() *bool { v := true; return &v }
 
 // attachTab adopts a new page, which is paused until it is fully set up.
 func (s *Session) attachTab(c *cdpconn.Session, info *target.Info) {
-	t := &Tab{s: s, targetID: info.TargetID, cdp: c, frames: map[cdp.FrameID]*cdpconn.Session{}, onDlg: map[int]func(){}, refs: map[string]ref{}}
+	t := &Tab{s: s, targetID: info.TargetID, cdp: c, frames: map[cdp.FrameID]*cdpconn.Session{}, onStop: map[int]func(error){}, refs: map[string]ref{}, ready: true, quiet: true}
 	s.addFrame(t.mainFrame())
 	ctx, cancel := context.WithTimeout(s.context(), actionTimeout)
 	defer cancel()
@@ -63,6 +72,7 @@ func (s *Session) attachTab(c *cdpconn.Session, info *target.Info) {
 		})),
 		// Hidden tabs otherwise stop rendering, which breaks screenshots and the live view.
 		second(cdp.Call(ctx, b, emulation.SetFocusEmulationEnabled, emulation.SetFocusEmulationEnabledParams{Enabled: true})),
+		second(cdp.Call(ctx, b, inspector.Enable, cdp.Empty{})),
 		second(cdp.Call(ctx, b, runtime.RunIfWaitingForDebugger, cdp.Empty{})),
 		b.Wait(),
 	)
@@ -97,6 +107,7 @@ func second[T any](_ T, err error) error { return err }
 func (t *Tab) setup(ctx context.Context, c cdp.Session) error {
 	return errors.Join(
 		second(cdp.Call(ctx, c, page.Enable, page.EnableParams{})),
+		second(cdp.Call(ctx, c, page.SetLifecycleEventsEnabled, page.SetLifecycleEventsEnabledParams{Enabled: true})),
 		second(cdp.Call(ctx, c, target.SetAutoAttach, target.SetAutoAttachParams{
 			AutoAttach: true, WaitForDebuggerOnStart: true, Flatten: on(),
 			Filter: target.Filter{{Type: "iframe"}},
@@ -143,10 +154,31 @@ func (t *Tab) onEvent(c *cdpconn.Session, method string, params jsonv2.Value) {
 		}
 		if jsonv2.Unmarshal(params, &ev) == nil && ev.FrameID == t.mainFrame() {
 			t.mu.Lock()
-			t.loading = method == page.FrameStartedLoading.Method
+			if t.loading = method == page.FrameStartedLoading.Method; t.loading {
+				t.fresh, t.ready, t.quiet = false, false, false
+			} else {
+				t.ready = true
+				t.quiet = t.quiet || !t.fresh // such as a download: the old document stays
+			}
 			t.mu.Unlock()
 			t.notify()
 		}
+	case page.LifecycleEvent.Method:
+		var ev page.EventLifecycleEvent
+		if jsonv2.Unmarshal(params, &ev) != nil || ev.FrameID != t.mainFrame() {
+			return
+		}
+		t.mu.Lock()
+		switch ev.Name {
+		case "init":
+			t.fresh, t.httpStatus, t.statusKnown = true, 0, false
+		case "DOMContentLoaded":
+			t.ready = t.ready || t.fresh
+		case "networkAlmostIdle":
+			t.quiet = t.quiet || t.fresh // otherwise it is about the previous document
+		}
+		t.mu.Unlock()
+		t.notify()
 	case page.JavascriptDialogOpening.Method:
 		var ev page.EventJavascriptDialogOpening
 		if jsonv2.Unmarshal(params, &ev) != nil {
@@ -154,8 +186,17 @@ func (t *Tab) onEvent(c *cdpconn.Session, method string, params jsonv2.Value) {
 		}
 		t.mu.Lock()
 		t.dialog = &Dialog{Type: string(ev.Type), Message: ev.Message, Default: ev.DefaultPrompt, cdp: c}
-		for _, fn := range t.onDlg {
-			fn()
+		t.interrupt(errInterrupted)
+		t.mu.Unlock()
+		t.notify()
+	case inspector.TargetCrashed.Method, inspector.TargetReloadedAfterCrash.Method:
+		if c != t.cdp { // a crashed iframe is just missing from snapshots
+			return
+		}
+		t.mu.Lock()
+		if t.crashed = method == inspector.TargetCrashed.Method; t.crashed {
+			t.loading, t.ready, t.quiet, t.dialog = false, true, true, nil
+			t.interrupt(ErrCrashed)
 		}
 		t.mu.Unlock()
 		t.notify()
@@ -187,21 +228,32 @@ func (t *Tab) session(frame cdp.FrameID, parent *cdpconn.Session) *cdpconn.Sessi
 	return parent
 }
 
-// onDialog registers fn to run when a dialog opens. ok is false if one is open.
-func (t *Tab) onDialog(fn func()) (stop func(), ok bool) {
+// interrupt stops running actions. t.mu must be held.
+func (t *Tab) interrupt(why error) {
+	for _, fn := range t.onStop {
+		fn(why)
+	}
+}
+
+// guard registers fn to run when the page gets blocked, and fails if it is.
+// Only loading a page is possible after a crash.
+func (t *Tab) guard(loads bool, fn func(error)) (stop func(), err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.dialog != nil {
-		return nil, false
+	switch {
+	case t.crashed && !loads:
+		return nil, ErrCrashed
+	case t.dialog != nil:
+		return nil, ErrDialogOpen
 	}
-	id := t.nextDlg
-	t.nextDlg++
-	t.onDlg[id] = fn
+	id := t.nextID
+	t.nextID++
+	t.onStop[id] = fn
 	return func() {
 		t.mu.Lock()
-		delete(t.onDlg, id)
+		delete(t.onStop, id)
 		t.mu.Unlock()
-	}, true
+	}, nil
 }
 
 func (t *Tab) status() (*Dialog, bool) {
@@ -246,10 +298,30 @@ func (t *Tab) Navigate(ctx context.Context, rawURL string) error {
 	if err != nil {
 		return err
 	}
-	if r.ErrorText != "" && !r.IsDownload {
-		return fmt.Errorf("could not load %s: %s", rawURL, r.ErrorText)
+	if err := t.Settle(ctx); err != nil { // even on failure, as an error page loads
+		return err
 	}
-	return t.Settle(ctx)
+	if r.ErrorText != "" && !r.IsDownload {
+		return fmt.Errorf("could not load %s: %s", rawURL, t.explain(rawURL, r.ErrorText))
+	}
+	return nil
+}
+
+// explain replaces Chromium's generic error for a connection that the egress
+// proxy refused.
+func (t *Tab) explain(rawURL, chromium string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || t.s.mgr.opt.ProxyFailure == nil || !strings.Contains(chromium, "TUNNEL") {
+		return chromium
+	}
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+	}
+	if why := t.s.mgr.opt.ProxyFailure(net.JoinHostPort(u.Hostname(), port)); why != "" {
+		return why
+	}
+	return chromium
 }
 
 // Back and Forward move through history; Reload reloads the page.
@@ -283,8 +355,9 @@ func (t *Tab) Reload(ctx context.Context) error {
 }
 
 // Settle gives the page a moment to react to an action, then waits for any
-// navigation it caused. A page still loading after that is not an error; State
-// reports it.
+// navigation it caused: first for the document, then briefly for scripts to
+// render it. Waiting for all resources would be pointless, as some pages never
+// finish. Running out of time is not an error; State reports a loading page.
 func (t *Tab) Settle(ctx context.Context) error {
 	select {
 	case <-time.After(150 * time.Millisecond):
@@ -293,12 +366,53 @@ func (t *Tab) Settle(ctx context.Context) error {
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	}
-	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if err := t.await(ctx, 10*time.Second, func() bool { return t.ready }); err != nil {
+		return err
+	}
+	if err := t.await(ctx, 2*time.Second, func() bool { return t.quiet }); err != nil {
+		return err
+	}
+	t.readStatus(ctx)
+	return nil
+}
+
+// readStatus asks a new document for its HTTP status. Failing is harmless.
+func (t *Tab) readStatus(ctx context.Context) {
+	t.mu.Lock()
+	known := t.statusKnown
+	t.statusKnown = true
+	t.mu.Unlock()
+	if known {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	f := &frame{id: t.mainFrame(), session: t.cdp}
+	world, err := f.world(ctx)
+	if err != nil {
+		return
+	}
+	r, err := cdp.Call(ctx, t.cdp, runtime.Evaluate, runtime.EvaluateParams{
+		Expression: `performance.getEntriesByType("navigation")[0]?.responseStatus ?? 0`, ContextID: world, ReturnByValue: on(),
+	})
+	var status int
+	if err != nil || jsonv2.Unmarshal(r.Result.Value, &status) != nil || status < 400 {
+		return
+	}
+	t.mu.Lock()
+	t.httpStatus = status
+	t.mu.Unlock()
+}
+
+// await waits until cond, evaluated with t.mu held, is true, the tab is gone or
+// the limit has passed.
+func (t *Tab) await(ctx context.Context, limit time.Duration, cond func() bool) error {
+	wait, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	err := t.s.waitFor(wait, func() bool {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		return !t.loading || !slices.Contains(t.s.tabs, t)
+		return cond() || !slices.Contains(t.s.tabs, t)
 	})
 	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 		return nil

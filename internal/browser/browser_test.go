@@ -78,7 +78,7 @@ func evalGesture(ctx context.Context, tab *Tab, script string) error {
 
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		if cond() {
 			return
 		}
@@ -151,7 +151,7 @@ func TestCrashLosesSessionsButRecovers(t *testing.T) {
 	syscall.Kill(-s.proc.cmd.Process.Pid, syscall.SIGKILL)
 	select {
 	case <-s.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("session survived the crash")
 	}
 	newSession(t, m)

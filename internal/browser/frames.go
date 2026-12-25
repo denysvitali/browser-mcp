@@ -28,6 +28,7 @@ type frame struct {
 	id      cdp.FrameID
 	loader  cdp.LoaderID // changes whenever the document is replaced
 	url     string
+	pdf     bool
 	session *cdpconn.Session
 	parent  *frame            // nil for the top frame
 	owner   cdp.BackendNodeID // the iframe element, a node of the parent; set by snapshots
@@ -80,7 +81,7 @@ func (t *Tab) loadFrames(ctx context.Context) ([]*frame, error) {
 			if byID[f.ID] != nil {
 				return
 			}
-			n := &frame{id: f.ID, loader: f.LoaderID, url: f.URL, session: sessions[i]}
+			n := &frame{id: f.ID, loader: f.LoaderID, url: f.URL, pdf: f.MimeType == "application/pdf", session: sessions[i]}
 			byID[f.ID], parents[n] = n, f.ParentID
 			all = append(all, n)
 		})

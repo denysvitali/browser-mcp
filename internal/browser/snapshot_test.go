@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"regexp"
 	"strings"
@@ -86,9 +87,7 @@ func TestSnapshotOutline(t *testing.T) {
 <details><summary>More</summary>hidden</details>
 <div style="display:none">invisible</div><span aria-hidden=true>&#xe001;</span>`)
 	want := `- heading "Hello big world" level=1
-- See
-- link "the docs" [e] url=/docs?x=1
-- now
+- See [the docs][e] now
 - Second
 - clickable [e]: Click me
 - form
@@ -103,13 +102,11 @@ func TestSnapshotOutline(t *testing.T) {
 - textbox "Editor" [e]: rich text
 - table [e]
   - row: City | Temp
-  - row: Rome | 
-  - row
-    - cell: Oslo
-    - link "3" [e] url=https://example.com/
+  - row: Rome |
+  - row: Oslo | [3][e]
 - list
   - listitem: one
-  - link "two" [e] url=/#
+  - link "two" [e] url=#
 - button "Menu Menu" [e] collapsed
 - image "Logo" [e]
 - button "More" [e] collapsed
@@ -129,13 +126,52 @@ func TestSnapshotFilterAndCap(t *testing.T) {
 	if got := snap(t, s, SnapshotOptions{Filter: "nowhere"}); !strings.Contains(got, "Nothing on the page matches") {
 		t.Errorf("got %q", got)
 	}
-	full := snap(t, s, SnapshotOptions{})
-	if n := len(full); n < maxSnapshot*9/10 || n > maxSnapshot+500 || !strings.Contains(full, "more lines not shown") {
-		t.Errorf("%d characters, ending %q", n, full[max(0, n-200):])
+	link := refOf(t, snap(t, s, SnapshotOptions{Filter: "Alpha"}), "Alpha")
+	if got := snap(t, s, SnapshotOptions{Ref: link}); !strings.HasPrefix(got, "- link \"Alpha\" ["+link+"] url=http://") {
+		t.Errorf("subtree does not show the full URL: %q", got)
 	}
-	link := refOf(t, full, "Alpha")
-	if got := snap(t, s, SnapshotOptions{Ref: link}); got != "- link \"Alpha\" ["+link+"] url=/a\n" {
-		t.Errorf("subtree: %q", got)
+	// The parts together hold every button exactly once.
+	var all strings.Builder
+	part := 1
+	for ; ; part++ {
+		got := snap(t, s, SnapshotOptions{Part: part})
+		if len(got) > maxSnapshot+500 {
+			t.Fatalf("part %d has %d characters", part, len(got))
+		}
+		all.WriteString(got)
+		if strings.Contains(got, "the last.]") {
+			break
+		}
+	}
+	if part < 2 {
+		t.Error("expected several parts")
+	}
+	for i := range 600 {
+		if n := strings.Count(all.String(), fmt.Sprintf("Button number %d x", i)); n != 1 {
+			t.Fatalf("button %d appears %d times", i, n)
+		}
+	}
+	err := s.Observe(t.Context(), "snapshot", "", func(ctx context.Context, tab *Tab) error {
+		_, err := tab.Snapshot(ctx, SnapshotOptions{Part: part + 1})
+		return err
+	})
+	if err == nil {
+		t.Error("a part past the end is not an error")
+	}
+}
+
+func TestShortURL(t *testing.T) {
+	long := strings.Repeat("x", 100)
+	for _, c := range [][3]string{
+		{"https://a.com/b?c=1", "https://a.com/", "/b?c=1"},
+		{"https://a.com/b#top", "https://a.com/b#old", "#top"},
+		{"https://b.com/", "https://a.com/", "https://b.com/"},
+		{"https://a.com/dp/1?" + long, "https://a.com/s?k=1", "/dp/1?…"},
+		{"https://a.com.evil.com/b", "https://a.com/", "https://a.com.evil.com/b"},
+	} {
+		if got := shortURL(c[0], c[1]); got != c[2] {
+			t.Errorf("shortURL(%q, %q) = %q, want %q", c[0], c[1], got, c[2])
+		}
 	}
 }
 

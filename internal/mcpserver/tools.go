@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -44,7 +45,8 @@ type historyArgs struct {
 type snapshotArgs struct {
 	sessionArg
 	Filter string `json:"filter,omitempty" jsonschema:"keep only lines containing this text, with their ancestors"`
-	Ref    string `json:"ref,omitempty" jsonschema:"show only this element and what is inside it"`
+	Ref    string `json:"ref,omitempty" jsonschema:"show only this element and what is inside it, with a link's full URL"`
+	Part   int    `json:"part,omitempty" jsonschema:"which part of a long page, starting at 1"`
 }
 
 type screenshotArgs struct {
@@ -60,6 +62,26 @@ type clickArgs struct {
 	Y      *float64 `json:"y,omitempty" jsonschema:"see x"`
 	Button string   `json:"button,omitempty" enum:"left,right,middle" jsonschema:"default left"`
 	Double bool     `json:"double,omitempty" jsonschema:"double-click"`
+}
+
+type hoverArgs struct {
+	sessionArg
+	Ref string   `json:"ref,omitempty" jsonschema:"element ref from snapshot"`
+	X   *float64 `json:"x,omitempty" jsonschema:"viewport position in CSS pixels, together with y, instead of ref"`
+	Y   *float64 `json:"y,omitempty" jsonschema:"see x"`
+}
+
+type uploadArgs struct {
+	sessionArg
+	Ref   string       `json:"ref" jsonschema:"file field, or the button that opens the file chooser"`
+	Files []uploadFile `json:"files" jsonschema:"files to choose"`
+}
+
+type uploadFile struct {
+	Name       string  `json:"name,omitempty" jsonschema:"file name the page sees; optional with download_id"`
+	Text       *string `json:"text,omitempty" jsonschema:"content of a text file"`
+	Base64     *string `json:"base64,omitempty" jsonschema:"content of a binary file, base64-encoded"`
+	DownloadID string  `json:"download_id,omitempty" jsonschema:"use a file this session downloaded, by its id from downloads"`
 }
 
 type dragArgs struct {
@@ -103,7 +125,7 @@ type waitArgs struct {
 	Text     string  `json:"text,omitempty" jsonschema:"text that must be visible"`
 	TextGone string  `json:"text_gone,omitempty" jsonschema:"text that must not be visible"`
 	URL      string  `json:"url,omitempty" jsonschema:"text the page URL must contain"`
-	Download bool    `json:"download,omitempty" jsonschema:"all downloads finished, and there is at least one"`
+	Download bool    `json:"download,omitempty" jsonschema:"the download started by the latest action has finished"`
 	Timeout  float64 `json:"timeout_seconds,omitempty" jsonschema:"default 10, at most 60"`
 }
 
@@ -167,7 +189,7 @@ func (s *server) addTools(srv *mcp.Server) {
 	})
 	addTool(srv, mcp.Tool{
 		Name:        "snapshot",
-		Description: "Read the page as a text outline in which elements carry refs for click, type and other tools. This is the main way to see a page; prefer it to screenshot. Take a new one after the page changes, and use filter or ref to keep large pages short.",
+		Description: "Read the page as a text outline in which elements carry refs for click, type and other tools. This is the main way to see a page; prefer it to screenshot. In running text, links look like [name][e12]. Take a new snapshot after the page changes, and use filter or ref to keep large pages short.",
 		Annotations: readOnly(),
 	}, s.snapshot)
 	addTool(srv, mcp.Tool{
@@ -193,6 +215,22 @@ func (s *server) addTools(srv *mcp.Server) {
 		}
 		return s.act(ctx, in.SessionID, "click", describePoint(at), func(ctx context.Context, t *browser.Tab) error { return t.Click(ctx, at, button, count) })
 	})
+	addTool(srv, mcp.Tool{
+		Name:        "hover",
+		Description: "Move the mouse over an element or position without clicking, to open hover menus and tooltips.",
+		Annotations: changes(false, true),
+	}, func(ctx context.Context, in hoverArgs) (*mcp.CallToolResult, error) {
+		at, err := point("", in.Ref, in.X, in.Y)
+		if err != nil {
+			return nil, err
+		}
+		return s.act(ctx, in.SessionID, "hover", describePoint(at), func(ctx context.Context, t *browser.Tab) error { return t.Hover(ctx, at) })
+	})
+	addTool(srv, mcp.Tool{
+		Name:        "upload_file",
+		Description: "Choose files for a file field or upload button. Give each file's content as text or base64 (a few MB at most), or reuse a file the session downloaded.",
+		Annotations: changes(true, false),
+	}, s.upload)
 	addTool(srv, mcp.Tool{
 		Name:        "drag",
 		Description: "Drag with the left mouse button from one element or position to another, for sliders, sortable lists and drag-and-drop.",
@@ -318,8 +356,8 @@ func (s *server) run(ctx context.Context, sess *browser.Session, via func(contex
 	limited, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	err := via(limited, action, detail, fn)
-	if err != nil && ctx.Err() == nil && limited.Err() != nil {
-		err = errTimeout
+	if errors.Is(err, context.DeadlineExceeded) { // while waiting for the session's previous action
+		err = browser.ErrTimeout
 	}
 	log := s.log.With("session", sess.ID, "action", action, "detail", detail, "duration", time.Since(start).Round(time.Millisecond))
 	if err != nil {
@@ -328,8 +366,6 @@ func (s *server) run(ctx context.Context, sess *browser.Session, via func(contex
 	log.Info("action")
 	return err
 }
-
-var errTimeout = errors.New("timed out: the page may be busy; look at it with snapshot or screenshot, then try again")
 
 // withState adds the page state to an error, as the way out often depends on
 // it, for instance on an open dialog.
@@ -406,7 +442,7 @@ func (s *server) snapshot(ctx context.Context, in snapshotArgs) (*mcp.CallToolRe
 	var out string
 	done := false
 	err = s.run(ctx, sess, sess.Observe, "snapshot", strings.TrimSpace(in.Ref+" "+in.Filter), actionTimeout, func(ctx context.Context, t *browser.Tab) (err error) {
-		out, err = t.Snapshot(ctx, browser.SnapshotOptions{Filter: in.Filter, Ref: in.Ref})
+		out, err = t.Snapshot(ctx, browser.SnapshotOptions{Filter: in.Filter, Ref: in.Ref, Part: in.Part})
 		done = err == nil
 		return err
 	})
@@ -445,6 +481,35 @@ func (s *server) screenshot(ctx context.Context, in screenshotArgs) (*mcp.CallTo
 	return &mcp.CallToolResult{Content: []mcp.Content{&img}}, nil
 }
 
+func (s *server) upload(ctx context.Context, in uploadArgs) (*mcp.CallToolResult, error) {
+	files := make([]browser.File, len(in.Files))
+	for i, f := range in.Files {
+		files[i] = browser.File{Name: f.Name, Download: f.DownloadID}
+		given := 0
+		if f.Text != nil {
+			files[i].Data = []byte(*f.Text)
+			given++
+		}
+		if f.Base64 != nil {
+			data, err := base64.StdEncoding.DecodeString(*f.Base64)
+			if err != nil {
+				return nil, fmt.Errorf("file %d: %w", i+1, err)
+			}
+			files[i].Data = data
+			given++
+		}
+		if f.DownloadID != "" {
+			given++
+		}
+		if given != 1 {
+			return nil, fmt.Errorf("file %d needs exactly one of text, base64 or download_id", i+1)
+		}
+	}
+	return s.act(ctx, in.SessionID, "upload_file", fmt.Sprintf("%s %d file(s)", in.Ref, len(files)), func(ctx context.Context, t *browser.Tab) error {
+		return t.Upload(ctx, in.Ref, files)
+	})
+}
+
 func (s *server) waitFor(ctx context.Context, in waitArgs) (*mcp.CallToolResult, error) {
 	if in.Text == "" && in.TextGone == "" && in.URL == "" && !in.Download {
 		return nil, errors.New("pass at least one of text, text_gone, url or download")
@@ -466,10 +531,7 @@ func (s *server) waitFor(ctx context.Context, in waitArgs) (*mcp.CallToolResult,
 		done = err == nil
 		return err
 	})
-	switch {
-	case errors.Is(err, errTimeout):
-		err = fmt.Errorf("not fulfilled within %g seconds; look at the page with snapshot, or wait again", in.Timeout)
-	case err == nil && !done:
+	if err == nil && !done {
 		err = errDialogOpened
 	}
 	if err != nil {

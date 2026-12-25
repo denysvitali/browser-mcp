@@ -70,7 +70,8 @@ func run(cfg config) error {
 		return srv, l.Addr(), nil
 	}
 
-	proxy, proxyAddr, err := serve("egress", "127.0.0.1:0", egress.New(egress.Options{Allow: cfg.AllowNetworks, Logger: log}))
+	filter := egress.New(egress.Options{Allow: cfg.AllowNetworks, Logger: log})
+	proxy, proxyAddr, err := serve("egress", "127.0.0.1:0", filter)
 	if err != nil {
 		return err
 	}
@@ -79,7 +80,9 @@ func run(cfg config) error {
 	manager, err := browser.Start(ctx, browser.Options{
 		Chromium:         cfg.Chromium,
 		NoSandbox:        cfg.NoSandbox,
+		WebGL:            cfg.WebGL,
 		Proxy:            proxyAddr.String(),
+		ProxyFailure:     filter.Failure,
 		DataDir:          cfg.DataDir,
 		Width:            cfg.Width,
 		Height:           cfg.Height,

@@ -6,7 +6,8 @@ UI to watch them live, take over, or stop them.
 - **Isolated sessions.** Each has its own cookies, storage and downloads, and
   outlives the MCP connection. Clients only see their own.
 - **Made for agents.** Pages are read as compact text outlines with element
-  refs, including cross-origin iframes and shadow DOM.
+  refs, including cross-origin iframes and shadow DOM. Long pages come in parts
+  and can be filtered.
 - **Contained.** All browser traffic passes a built-in proxy that blocks private
   networks and cloud metadata.
 
@@ -40,7 +41,7 @@ works, but then a browser exploit can reach every session's cookies.
 | Sessions | `session_create` `session_list` `session_close` |
 | Navigation | `navigate` `history` `tabs` |
 | Reading | `snapshot` `screenshot` `wait_for` `downloads` |
-| Acting | `click` `drag` `type` `press_key` `select_option` `scroll` `handle_dialog` |
+| Acting | `click` `hover` `drag` `type` `upload_file` `press_key` `select_option` `scroll` `handle_dialog` |
 | Opt-in | `evaluate` |
 
 Agents can work through captchas with the ordinary tools. The browser does not
@@ -64,6 +65,7 @@ Environment variables, all prefixed with `BROWSER_MCP_`:
 | `MAX_DOWNLOAD_MB` | `1024` | Per file |
 | `VIEWPORT` | `1280x800` | |
 | `ENABLE_EVALUATE` | `false` | Offer the `evaluate` tool |
+| `ENABLE_WEBGL` | `false` | Software WebGL, for maps and 3D pages; slow, and exposes more of Chromium to pages |
 | `NO_SANDBOX` | `false` | See above |
 | `CHROMIUM` | `/usr/bin/chromium` | |
 | `DATA_DIR` | temp dir (`/data` in the image) | Profile and downloads; wiped on start |

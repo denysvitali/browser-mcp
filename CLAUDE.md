@@ -17,7 +17,9 @@ configuration are in README.md; keep both files brief and current.
 
 - Every tool resolves its session through `Manager.Get(owner, id)`. `Lookup` and `All` ignore ownership and are for the UI only.
 - Page actions go through `Session.Do` (exclusive, refused during human control) or `Session.Observe` (read-only). Details passed to them are logged, so never include typed text.
-- An open JavaScript dialog blocks most CDP calls; `Do` and `Observe` handle that.
+- An open JavaScript dialog or a crashed renderer blocks most CDP calls; `Tab.guard` interrupts actions then.
+- After an action, `Tab.Settle` waits for the new document and briefly for its scripts, never for all resources.
+- Snapshots must stay short and readable. Reduce what trips up agents on real sites to a case in `realworld_test.go`.
 - Never set `NativeVirtualKeyCode` on key events: Chromium then runs its own shortcuts, which can open `chrome://` pages.
 - Page content is hostile: quote it in tool output, use `textContent` in the UI.
 - No fingerprint spoofing or captcha-solving services, and no tool that asks a human.

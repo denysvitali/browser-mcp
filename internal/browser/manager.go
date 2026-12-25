@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("no such session: it was closed, expired, or belongs to someone else; use session_list or session_create")
+	ErrNotFound = errors.New("no such session: it was closed, expired, lost in a browser crash, or belongs to someone else; use session_list or session_create")
 	ErrLimit    = errors.New("session limit reached: close a session first")
 )
 
@@ -31,8 +31,10 @@ var (
 type Options struct {
 	Chromium         string // path to the executable
 	NoSandbox        bool
-	Proxy            string // host:port of the egress proxy; empty means direct
-	DataDir          string // holds the profile and downloads; wiped on start
+	WebGL            bool                         // in software; there is no GPU
+	Proxy            string                       // host:port of the egress proxy; empty means direct
+	ProxyFailure     func(hostport string) string // why the proxy refused a host, or ""
+	DataDir          string                       // holds the profile and downloads; wiped on start
 	Width, Height    int
 	MaxPerOwner      int
 	MaxTotal         int
@@ -228,6 +230,7 @@ func (m *Manager) Create(ctx context.Context, owner, name string) (*Session, err
 		changed:   make(chan struct{}),
 	}
 	s.dir = filepath.Join(m.opt.DataDir, "downloads", s.ID)
+	s.uploads = filepath.Join(m.opt.DataDir, "uploads", s.ID)
 	m.mu.Lock()
 	release()
 	if m.proc != p {

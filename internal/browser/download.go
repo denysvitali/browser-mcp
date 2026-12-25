@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
@@ -22,8 +23,10 @@ type Download struct {
 	Received int64  `json:"received_bytes"`
 	Total    int64  `json:"total_bytes,omitempty"`
 	Error    string `json:"error,omitempty"`
+	Recent   bool   `json:"-"` // it began with or after the latest action
 
-	frame cdp.FrameID
+	frame   cdp.FrameID
+	started time.Time
 }
 
 // initDownloads uses a browser-level CDP session of its own, because each one
@@ -58,8 +61,8 @@ func (s *Session) onDownloadEvent(method string, params jsonv2.Value) {
 		}
 		s.mu.Lock()
 		s.downloads = append(s.downloads, &Download{
-			ID: ev.GUID, URL: ev.URL, State: "inProgress", frame: ev.FrameID,
-			Name: filepath.Base(filepath.Clean("/" + strings.ReplaceAll(ev.SuggestedFilename, `\`, "/"))),
+			ID: ev.GUID, URL: ev.URL, State: "inProgress", frame: ev.FrameID, started: time.Now(),
+			Name: safeName(ev.SuggestedFilename),
 		})
 		s.notify()
 		s.mu.Unlock()
@@ -98,7 +101,9 @@ func (s *Session) Downloads() []Download {
 	defer s.mu.Unlock()
 	var out []Download
 	for _, d := range s.ownDownloads() {
-		out = append(out, *d)
+		c := *d
+		c.Recent = !d.started.Before(s.lastDo)
+		out = append(out, c)
 	}
 	return out
 }
@@ -135,4 +140,13 @@ func (s *Session) OpenDownload(id string) (*os.File, Download, error) {
 		return f, d, err
 	}
 	return nil, Download{}, fmt.Errorf("no download %q", id)
+}
+
+// safeName reduces a name chosen by a page or an agent to a plain file name.
+func safeName(name string) string {
+	name = filepath.Base(filepath.Clean("/" + strings.ReplaceAll(name, `\`, "/")))
+	if name == "/" {
+		return ""
+	}
+	return name
 }

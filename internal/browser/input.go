@@ -43,16 +43,41 @@ const describeJS = `function() {
 	return "<" + e.localName + (e.id ? ' id="' + e.id + '"' : "") + cls + ">" + (text ? ' "' + text + '"' : "");
 }`
 
-// receivesJS tells whether a click that lands on hit acts on this element.
-const receivesJS = `function(hit) {
+// receivesJS tells whether a click that lands on hit acts on this element. The
+// second look, by position, resolves pseudo-elements to the element they
+// decorate; the element's own root is asked because it may be a closed one.
+const receivesJS = `function(hit, x, y) {
 	const up = (n) => n.assignedSlot || n.parentNode || n.host;
-	for (let n = hit; n; n = up(n)) {
-		if (n === this || (n.localName === "label" && n.control === this)) return true;
-		if (this.localName === "label" && n === this.control) return true;
-	}
-	for (let n = this; n; n = up(n)) if (n === hit) return hit.matches?.("a, button, label, summary") ?? false;
-	return false;
+	const acts = (hit) => {
+		for (let n = hit; n; n = up(n)) {
+			if (n === this || (n.localName === "label" && n.control === this)) return true;
+			if (this.localName === "label" && n === this.control) return true;
+		}
+		for (let n = this; n; n = up(n)) if (n === hit) return hit.matches?.("a, button, label, summary") ?? false;
+		return false;
+	};
+	return acts(hit) || acts(this.getRootNode().elementFromPoint?.(x, y));
 }`
+
+// blocker describes what is in the way in a frame, with its ref if it has one.
+// Of an iframe's content it describes the iframe.
+func (t *Tab) blocker(ctx context.Context, f *frame, hit cdp.FrameID, node cdp.BackendNodeID) string {
+	c := f.session
+	if hit != "" && hit != f.id {
+		if o, err := cdp.Call(ctx, c, dom.GetFrameOwner, dom.GetFrameOwnerParams{FrameID: hit}); err == nil {
+			node = o.BackendNodeID
+		}
+	}
+	s := describe(ctx, c, node)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for name, r := range t.refs {
+		if r.node == node && r.f.session == c {
+			return s + " [" + name + "]"
+		}
+	}
+	return s
+}
 
 // describe names a node of any frame of the session.
 func describe(ctx context.Context, c *cdpconn.Session, node cdp.BackendNodeID) string {
@@ -217,7 +242,7 @@ func (e *element) hit(ctx context.Context, x, y float64, views []view) (string, 
 		}
 		if i < len(views)-1 {
 			if n.BackendNodeID != v.owner {
-				return "its iframe is covered by " + describe(ctx, v.f.session, n.BackendNodeID), nil
+				return "its iframe is covered by " + e.t.blocker(ctx, v.f, n.FrameID, n.BackendNodeID), nil
 			}
 			continue
 		}
@@ -229,20 +254,20 @@ func (e *element) hit(ctx context.Context, x, y float64, views []view) (string, 
 			if err := e.call(ctx, `function() { return "contentWindow" in this }`, &isFrame); err != nil || isFrame {
 				return "", err
 			}
-			return "it is covered by " + describe(ctx, v.f.session, n.BackendNodeID), nil
+			return "it is covered by " + e.t.blocker(ctx, v.f, n.FrameID, n.BackendNodeID), nil
 		}
 		o, err := cdp.Call(ctx, v.f.session, dom.ResolveNode, dom.ResolveNodeParams{BackendNodeID: n.BackendNodeID, ExecutionContextID: e.world})
 		if err != nil {
 			return "the page is changing; try again", ctx.Err()
 		}
 		var ok bool
-		err = e.call(ctx, receivesJS, &ok, o.Object.ObjectID)
+		err = e.call(ctx, receivesJS, &ok, o.Object.ObjectID, vx, vy)
 		cdp.Call(ctx, v.f.session, runtime.ReleaseObject, runtime.ReleaseObjectParams{ObjectID: o.Object.ObjectID})
 		if err != nil {
 			return "", err
 		}
 		if !ok {
-			return "it is covered by " + describe(ctx, v.f.session, n.BackendNodeID), nil
+			return "it is covered by " + e.t.blocker(ctx, v.f, n.FrameID, n.BackendNodeID), nil
 		}
 	}
 	return "", nil
@@ -317,6 +342,7 @@ func (t *Tab) Click(ctx context.Context, at Point, button string, count int) err
 			const s = this.closest?.("select");
 			// Its popup is drawn outside the page, where neither snapshots nor clicks reach.
 			if (left && s && !s.multiple && s.size < 2) return "is a native dropdown: select an option by value or label instead of clicking";
+			if (left && this.localName === "input" && this.type === "file") return "opens a file chooser: use upload_file";
 			return "";
 		}`, &problem, button == "left"); err != nil {
 			return err
@@ -325,7 +351,15 @@ func (t *Tab) Click(ctx context.Context, at Point, button string, count int) err
 			return fmt.Errorf("%s %s", e.name, problem)
 		}
 		if x, y, err = e.aim(ctx); err != nil {
-			return err
+			label := e.label(ctx)
+			if label == nil {
+				return err
+			}
+			defer label.close(ctx)
+			var err2 error
+			if x, y, err2 = label.aim(ctx); err2 != nil {
+				return err
+			}
 		}
 	}
 	if err := t.mouse(ctx, input.DispatchMouseEventTypeMouseMoved, x, y, "", 0); err != nil {
@@ -344,6 +378,115 @@ func (t *Tab) Click(ctx context.Context, at Point, button string, count int) err
 		}
 	}
 	return t.Settle(ctx)
+}
+
+// label returns the label of a form control, which pages often show in place of
+// the hidden control, or nil.
+func (e *element) label(ctx context.Context) *element {
+	r, err := cdp.Call(ctx, e.f.session, runtime.CallFunctionOn, runtime.CallFunctionOnParams{
+		FunctionDeclaration: `function() { return this.labels?.[0] ?? null }`, ObjectID: e.obj,
+	})
+	if err != nil || r.Result.ObjectID == "" {
+		return nil
+	}
+	l := *e
+	l.obj = r.Result.ObjectID
+	n, err := cdp.Call(ctx, e.f.session, dom.DescribeNode, dom.DescribeNodeParams{ObjectID: l.obj})
+	if err != nil {
+		l.close(ctx)
+		return nil
+	}
+	l.node = n.Node.BackendNodeID
+	return &l
+}
+
+// Hover moves the mouse over a point, for menus and tooltips.
+func (t *Tab) Hover(ctx context.Context, at Point) error {
+	ctx, cancel := context.WithTimeout(ctx, actionTimeout)
+	defer cancel()
+	x, y := at.X, at.Y
+	if at.Ref == "" {
+		if err := t.checkPoint(ctx, at); err != nil {
+			return err
+		}
+	} else {
+		e, err := t.resolve(ctx, at.Ref)
+		if err != nil {
+			return err
+		}
+		defer e.close(ctx)
+		if x, y, err = e.aim(ctx); err != nil {
+			return err
+		}
+	}
+	if err := t.mouse(ctx, input.DispatchMouseEventTypeMouseMoved, x, y, "", 0); err != nil {
+		return err
+	}
+	return t.Settle(ctx)
+}
+
+// Upload gives files to a file input, or to whatever file chooser opens when
+// the element is clicked.
+func (t *Tab) Upload(ctx context.Context, ref string, files []File) error {
+	ctx, cancel := context.WithTimeout(ctx, actionTimeout)
+	defer cancel()
+	paths, err := t.s.saveUploads(files)
+	if err != nil {
+		return err
+	}
+	e, err := t.resolve(ctx, ref)
+	if err != nil {
+		return err
+	}
+	defer e.close(ctx)
+	if e, err = e.control(ctx); err != nil {
+		return err
+	}
+	defer e.close(ctx)
+	var isInput bool
+	if err := e.call(ctx, `function() { return this.localName === "input" && this.type === "file" }`, &isInput); err != nil {
+		return err
+	}
+	if isInput {
+		if _, err := cdp.Call(ctx, e.f.session, dom.SetFileInputFiles, dom.SetFileInputFilesParams{Files: paths, ObjectID: e.obj}); err != nil {
+			return err
+		}
+		return t.Settle(ctx)
+	}
+
+	opened := make(chan page.EventFileChooserOpened, 1)
+	defer e.f.session.Listen(func(method string, params jsonv2.Value) {
+		var ev page.EventFileChooserOpened
+		if method == page.FileChooserOpened.Method && jsonv2.Unmarshal(params, &ev) == nil {
+			select {
+			case opened <- ev:
+			default:
+			}
+		}
+	})()
+	if _, err := cdp.Call(ctx, e.f.session, page.SetInterceptFileChooserDialog, page.SetInterceptFileChooserDialogParams{Enabled: true}); err != nil {
+		return err
+	}
+	defer t.release(ctx, func(ctx context.Context) error {
+		return second(cdp.Call(ctx, e.f.session, page.SetInterceptFileChooserDialog, page.SetInterceptFileChooserDialogParams{}))
+	})
+	if err := t.Click(ctx, Point{Ref: ref}, "left", 1); err != nil {
+		return err
+	}
+	select {
+	case ev := <-opened:
+		if len(paths) > 1 && ev.Mode != page.FileChooserOpenedModeSelectMultiple {
+			return errors.New("this page takes only one file at a time")
+		}
+		if _, err := cdp.Call(ctx, e.f.session, dom.SetFileInputFiles, dom.SetFileInputFilesParams{Files: paths, BackendNodeID: ev.BackendNodeID}); err != nil {
+			return err
+		}
+		return t.Settle(ctx)
+	case <-time.After(2 * time.Second):
+		return fmt.Errorf("%s was clicked, but no file chooser opened; use the ref of the upload button or file field", e.name)
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
 }
 
 // locate returns the drag position of a point without scrolling.
@@ -494,14 +637,16 @@ func (t *Tab) dragEvent(ctx context.Context, typ input.DispatchDragEventType, x,
 // as typing into them depends on the locale.
 const prepareJS = `function(clear, text) {
 	const input = this.localName === "input", area = this.localName === "textarea";
+	// Code editors keep the text elsewhere, so only their own shortcut selects it all.
+	if (!input && clear) return {selectAll: true};
 	if (!input && !area) {
 		if (!this.isContentEditable) return {};
 		const range = document.createRange();
 		range.selectNodeContents(this);
-		if (!clear) range.collapse(false);
+		range.collapse(false);
 		getSelection().removeAllRanges();
 		getSelection().addRange(range);
-		return {empty: !this.textContent};
+		return {};
 	}
 	if (["date", "time", "datetime-local", "month", "week", "color", "range"].includes(this.type)) {
 		this.value = text;
@@ -532,6 +677,7 @@ const typableJS = `function() {
 	if (this.readOnly) return "is read-only";
 	if (this.localName === "select") return "is a native dropdown: select an option instead of typing";
 	if (this.localName === "button") return "is a button, which takes no text";
+	if (this.localName === "a" && !this.isContentEditable) return "is a link, which takes no text";
 	if (this.localName === "input" && ["checkbox", "radio", "button", "submit", "reset", "image", "file"].includes(this.type))
 		return "is a " + this.type + " input, which takes no text";
 	return "";
@@ -548,14 +694,11 @@ func (t *Tab) Type(ctx context.Context, ref, text string, clear, submit bool) er
 		if done, err = t.focusForTyping(ctx, ref, text, clear); err != nil {
 			return err
 		}
+	} else if err := t.checkFocus(ctx); err != nil {
+		return err
 	} else if clear {
-		if err := t.press(ctx, []key{namedKeys["control"]}, charKey('a')); err != nil {
+		if err := t.selectAll(ctx, text == ""); err != nil {
 			return err
-		}
-		if text == "" {
-			if err := t.press(ctx, nil, namedKeys["delete"]); err != nil {
-				return err
-			}
 		}
 	}
 	if !done {
@@ -570,6 +713,33 @@ func (t *Tab) Type(ctx context.Context, ref, text string, clear, submit bool) er
 		return err
 	}
 	return t.Settle(ctx)
+}
+
+// checkFocus fails if typed text would go nowhere.
+func (t *Tab) checkFocus(ctx context.Context) error {
+	world, err := (&frame{id: t.mainFrame(), session: t.cdp}).world(ctx)
+	if err != nil {
+		return err
+	}
+	r, err := cdp.Call(ctx, t.cdp, runtime.Evaluate, runtime.EvaluateParams{
+		Expression: `!document.activeElement || document.activeElement === document.body && !document.body.isContentEditable && document.designMode !== "on"`,
+		ContextID:  world, ReturnByValue: on(),
+	})
+	if err != nil {
+		return err
+	}
+	if string(r.Result.Value) == "true" {
+		return errors.New("no field is focused: pass the ref of one, or click it first; for keyboard shortcuts use press_key")
+	}
+	return nil
+}
+
+func (t *Tab) selectAll(ctx context.Context, thenDelete bool) error {
+	err := t.press(ctx, []key{namedKeys["control"]}, charKey('a'))
+	if err == nil && thenDelete {
+		err = t.press(ctx, nil, namedKeys["delete"])
+	}
+	return err
 }
 
 // focusForTyping reports done if the element already has the text.
@@ -600,6 +770,7 @@ func (t *Tab) focusForTyping(ctx context.Context, ref, text string, clear bool) 
 		Done     bool   `json:"done"`     // has the text already
 		Empty    bool   `json:"empty"`    // nothing to clear
 		Collapse bool   `json:"collapse"` // put the caret behind the selection
+		All      bool   `json:"selectAll"`
 		Error    string `json:"error"`
 	}
 	if err := e.call(ctx, prepareJS, &r, clear, text); err != nil {
@@ -608,6 +779,8 @@ func (t *Tab) focusForTyping(ctx context.Context, ref, text string, clear bool) 
 	switch {
 	case r.Error != "":
 		return false, fmt.Errorf("%s %s", e.name, r.Error)
+	case r.All:
+		return false, t.selectAll(ctx, text == "")
 	case r.Collapse:
 		return false, t.press(ctx, nil, namedKeys["arrowright"])
 	case clear && text == "" && !r.Done && !r.Empty:
@@ -856,7 +1029,7 @@ type WaitOptions struct {
 	Text     string // visible in any frame
 	TextGone string
 	URL      string // substring of the current URL
-	Download bool   // no download in progress and at least one finished
+	Download bool   // no download in progress and one of the latest action finished
 }
 
 // WaitFor polls until the conditions hold or ctx ends.
@@ -878,7 +1051,10 @@ func (t *Tab) WaitFor(ctx context.Context, opt WaitOptions) error {
 		case <-t.cdp.Done():
 			return fmt.Errorf("the tab was closed while waiting for %s", unmet)
 		case <-ctx.Done():
-			return fmt.Errorf("still waiting for %s: %w", unmet, context.Cause(ctx))
+			if err := context.Cause(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			return fmt.Errorf("still waiting for %s", unmet)
 		}
 	}
 }
@@ -897,7 +1073,7 @@ func (t *Tab) unmet(ctx context.Context, opt WaitOptions) string {
 			if d.State == "inProgress" {
 				return fmt.Sprintf("the download of %q", d.Name)
 			}
-			finished = finished || d.State == "completed"
+			finished = finished || d.State == "completed" && d.Recent
 		}
 		if !finished {
 			return "a download"
